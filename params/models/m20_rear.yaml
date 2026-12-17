@@ -1,0 +1,16 @@
+# The Lynx M20's rear camera, laid over camera_feeder_params.yaml by the launch for
+# robot_model m20. The M20 has no V4L2 camera on this host: its perception board
+# (10.21.31.103) serves each camera as H.265 RTSP, 1280x720 at 30 fps, and this
+# node is that stream's only client here (the WebRTC worker takes our RTP/JPEG).
+# One file per camera, because rclrs matches only a bare /** key.
+/**:
+  ros__parameters:
+    # config-interval=-1 resends VPS/SPS/PPS with every IDR: nvv4l2decoder joining the
+    # stream mid-GOP otherwise stalls for good (m20_103, 2026-12-17). The ISP controls in the
+    # factory file are not written: there is no v4l2src, and exposure_override_us has no effect.
+    source_override: "rtspsrc location=rtsp://10.21.31.103:8554/video2 protocols=tcp latency=50 ! rtph265depay ! h265parse config-interval=-1 ! nvv4l2decoder ! nvvidconv ! video/x-raw,format=I420 ! nvjpegenc"
+    # The stream's own rate, which the RTP branch keeps; ROS gets every third frame.
+    framerate: 30
+    ros_framerate: 10
+    # The WebRTC worker's input for this camera.
+    rtp_port: 5018
