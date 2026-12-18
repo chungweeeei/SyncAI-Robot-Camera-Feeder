@@ -39,7 +39,7 @@ const IMU_HISTORY: usize = 400;
 
 /// The sole opener of the camera: one capture pipeline whose MJPEG stream is teed to the WebRTC
 /// worker as RTP/JPEG and to ROS as `sensor_msgs/CompressedImage` on the relative topic
-/// `image_raw/compressed` (so `<robot_id>/image_raw/compressed`). See PROPOSAL.md.
+/// `image_raw/compressed` (so `<robot_id>/image_raw/compressed`).
 ///
 /// With a `camera_info_file`, the calibration is published once on `camera_info`, latched
 /// (reliable + transient local), rather than beside every image: it never changes while the node

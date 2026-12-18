@@ -3,22 +3,24 @@
 The ROS 2 package `syncai_camera_feeder`, written in Rust (`rclrs` 0.8) with GStreamer
 (`gstreamer` / `gstreamer-app` 0.24, built for GStreamer 1.20). It is meant to be the **sole
 opener of `/dev/syncai/camera0`**: one capture pipeline whose MJPEG stream is teed to the WebRTC
-worker as RTP/JPEG on `127.0.0.1` and to ROS as `sensor_msgs/CompressedImage`. `PROPOSAL.md`
-(Chinese) is the design and the source of truth for why it is shaped this way; read it before
-changing the architecture.
+worker as RTP/JPEG on `127.0.0.1` and to ROS as `sensor_msgs/CompressedImage`. The design
+document, `PROPOSAL.md` (Chinese), was removed in `5f21fc6`; `git show 5f21fc6^:PROPOSAL.md` reads
+it, for why the node is shaped this way.
 
-**Status:** the node is implemented and verified in the Dev Container against a `videotestsrc`
-stand-in. It has not yet run against the real camera on the robot (PROPOSAL.md §7 step 2), and
-the other repos (worker `rtpjpeg` branch, Workspace bringup, Backend compose) are not changed yet.
+**Status:** runs on the G23 (robot01) against the real camera, started by SyncAI-Robot-Workspace's
+nav, mapping and calibration sessions. On the Lynx M20 the launch runs one node per RTSP camera
+instead (see "Robot models" below); the front camera was measured on m20_103 on 2026-12-17, the
+rear one has not run.
 
 Its siblings are SyncAI-Robot-State and SyncAI-Robot-Driver-Manager (also Rust/rclrs); this repo
 copies their layout, Dev Container and CI, and their rclrs pitfalls apply here unchanged — see
 SyncAI-Robot-State's CLAUDE.md ("rclrs pitfalls") before writing node code.
 
 **The repo root is the package itself** (`package.xml` and `Cargo.toml` are at the root); the
-Workspace will pull it into `src/syncai_camera_feeder` with vcstool. `.devcontainer/` is only for
-developing this repo on its own. Unlike the siblings there is no `interface.repos`: the node uses
-only `sensor_msgs` / `std_msgs`, which the ros2_rust underlay builds.
+Workspace pulls it into `src/syncai_camera_feeder` with vcstool (its `dependencies.repos`).
+`.devcontainer/` is only for developing this repo on its own. Unlike the siblings there is no
+`interface.repos`: the node uses only `sensor_msgs` / `std_msgs`, which the ros2_rust underlay
+builds.
 
 ## Build and test
 
@@ -226,9 +228,24 @@ worker uses are built against it, so it will not be upgraded. The crates (`gstre
 feature compiles anywhere and then fails to resolve symbols when the binary is loaded on the
 robot. The Dev Container is also 22.04, so it links the same 1.20.
 
-SyncAI-Robot-Workspace's image currently installs the GStreamer *plugins* but not
-`libgstreamer1.0-dev` / `libgstreamer-plugins-base1.0-dev`; those have to be added there before
-this package can build in the Workspace (PROPOSAL.md §6.2).
+SyncAI-Robot-Workspace's `dev` stage installs `libgstreamer1.0-dev` /
+`libgstreamer-plugins-base1.0-dev`, and its `runtime-base` the plugins. A new element in a
+pipeline string goes in its `scripts/release/check_runtime.sh` list too, or the release image is
+only found missing it on a robot.
+
+## Robot models (`launch/camera_feeder.launch.py`)
+
+The launch reads `[system] robot_model` (missing = `g23`). A model in `MODEL_CAMERAS` (today
+`m20: [front, rear]`) has no V4L2 device here: the launch starts one node per camera under
+`<robot_id>/<camera>`, each with `params/models/<model>_<camera>.yaml` over the factory file —
+one file per camera, because rclrs matches only a bare `/**` key — and raises when one is
+missing. `frame_id` is `<robot_id>/<camera>_camera_optical_frame` and `camera_info_file`
+`config/calibration/<robot_id>/camera_<camera>.yaml`; the `camera_info_file:=` argument is
+ignored. The M20 files set a `source_override` that pulls the perception board's H.265 RTSP
+stream and decodes / encodes on the L4T elements (no software fallback: they do not run in the
+Dev Container), `framerate` 30, `ros_framerate` 10 and a `rtp_port` per camera (5008 / 5018).
+Keep `h265parse config-interval=-1`: without it `nvv4l2decoder` joining mid-GOP never outputs a
+frame. No `v4l2src` means no ISP controls and no effect from `exposure_override_us`.
 
 ## Real-robot safety
 
@@ -241,8 +258,7 @@ of this node, the WebRTC worker's direct-capture branch, `vizionsdk_ros2` or the
 ## Conventions
 
 - Everything in code and config is written in English: comments, log messages, README /
-  CLAUDE.md. Log messages carry a `[Module]` prefix (e.g. `[CameraFeederNode]`). PROPOSAL.md is
-  the exception and stays in Chinese.
+  CLAUDE.md. Log messages carry a `[Module]` prefix (e.g. `[CameraFeederNode]`).
 - Formatting follows the root `rustfmt.toml` (max_width 100); Cargo.toml enables
   `unsafe_code = "forbid"` and `clippy::all`.
 - Commits use Conventional Commits (`.github/prompt/copilot-commit-message-instructions.md`), in

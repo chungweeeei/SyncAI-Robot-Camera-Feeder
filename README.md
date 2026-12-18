@@ -26,12 +26,13 @@ v4l2src (MJPEG @60) ── rate limit @30 ── tee ─┬─ appsink ─► im
                                                    └─ appsink ─► image_stabilized/compressed
 ```
 
-The design, the alternatives that were rejected (v4l2loopback, shm, the worker as owner) and the
-changes it needs in the other repos are in [PROPOSAL.md](PROPOSAL.md) (Chinese).
+The design and the alternatives that were rejected (v4l2loopback, shm, the worker as owner) were in
+`PROPOSAL.md` (Chinese), removed in `5f21fc6`; `git show 5f21fc6^:PROPOSAL.md` reads it.
 
-**Status:** implemented and verified in the Dev Container with a `videotestsrc` stand-in (topic at
-30 Hz by default and 60 Hz with `ros_framerate:=0`, RTP/JPEG decoded by a separate receiver, exit-and-respawn on
-a pipeline error). Not yet run against the real camera on the robot.
+**Status:** runs on the G23 (robot01) against `/dev/syncai/camera0`, started by
+SyncAI-Robot-Workspace's nav, mapping and calibration sessions. On the Lynx M20 it reads the
+perception board's RTSP streams instead (see "The robot model" below): the front camera measured
+on m20_103 on 2026-12-17, the rear one not yet run.
 
 ## The node
 
@@ -129,8 +130,32 @@ a pipeline error). Not yet run against the real camera on the robot.
 Parameters (all read-only but `exposure_override_us`) are documented in
 [`params/camera_feeder_params.yaml`](params/camera_feeder_params.yaml).
 
+## The robot model
+
+The launch reads `[system] robot_model` from the instance INI (missing = `g23`, with a warning).
+The G23 runs the one node above. A model in the launch's `MODEL_CAMERAS` has no V4L2 camera on
+this host and runs **one node per camera** instead, each with
+`params/models/<model>_<camera>.yaml` laid over the factory file; the launch refuses a camera with
+no file. Today that is the M20:
+
+| Camera | Namespace | RTSP source | RTP port | `frame_id` | `camera_info` file |
+|---|---|---|---|---|---|
+| front | `<robot_id>/front` | `rtsp://10.21.31.103:8554/video1` | 5008 | `<robot_id>/front_camera_optical_frame` | `config/calibration/<robot_id>/camera_front.yaml` |
+| rear | `<robot_id>/rear` | `rtsp://10.21.31.103:8554/video2` | 5018 | `<robot_id>/rear_camera_optical_frame` | `config/calibration/<robot_id>/camera_rear.yaml` |
+
+- Each stream is H.265 1280x720 at 30 fps from the perception board. The `source_override`
+  depays it, decodes on `nvv4l2decoder` and encodes JPEG with `nvjpegenc`. That needs the L4T
+  plugins (the robot container's nvidia runtime), and there is no software fallback, so the
+  M20 files do not run in the Dev Container.
+- `h265parse config-interval=-1` is required: `nvv4l2decoder` joining the stream mid-GOP
+  otherwise never outputs a frame.
+- RTP keeps the stream's 30 fps; ROS gets `ros_framerate` 10. Measured on m20_103's front
+  camera: ~28 fps RTP, 8-10 Hz ROS, frames 10-30 ms old at a subscriber.
+- With no `v4l2src` the ISP controls are not written and `exposure_override_us` has no effect.
+- The `camera_info_file:=` launch argument is ignored on such a model.
+
 **This repo is itself a single colcon package** (`package.xml` / `Cargo.toml` live at the root),
-laid out like SyncAI-Robot-State and SyncAI-Robot-Driver-Manager, and is meant to be pulled into
+laid out like SyncAI-Robot-State and SyncAI-Robot-Driver-Manager, and is pulled into
 SyncAI-Robot-Workspace with vcstool as `src/syncai_camera_feeder`.
 
 ## Development environment
