@@ -1,0 +1,13 @@
+# The G23's front camera, laid over camera_feeder_params.yaml by the launch for robot_model g23:
+# the TechNexion VCS-AR0234-C on /dev/syncai/camera0 (syncai_sys_manager's udev rules, matched on
+# its serial). The factory file's ISP controls and rates are this camera model's.
+# One file per camera, because rclrs matches only a bare /** key.
+/**:
+  ros__parameters:
+    device: "/dev/syncai/camera0"
+    # The WebRTC worker's first camera (its VIDEO_RTP_IN_PORT).
+    rtp_port: 5008
+    # robotdog's copy of the front camera (its CAMERA_FEEDER_PORT). With nothing listening the
+    # kernel drops the packets and the node logs nothing. The worker's VIDEO_RTP_PORT_2 must stay
+    # off 5010.
+    rtp_extra_clients: "127.0.0.1:5010"

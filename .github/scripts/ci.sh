@@ -31,3 +31,6 @@ cd src/syncai_camera_feeder
 cargo clippy --target-dir /workspace/build/.clippy --all-targets -- -D warnings
 
 cargo test --target-dir /workspace/build/.clippy
+
+# The robot models' camera table and params files (ROS-free; PyYAML comes with ROS).
+python3 -m pytest -q test

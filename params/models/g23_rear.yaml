@@ -1,0 +1,10 @@
+# The G23's rear camera, laid over camera_feeder_params.yaml by the launch for robot_model g23:
+# the second VCS-AR0234-C, on /dev/syncai/camera1. Same model as the front one, so the factory
+# file's ISP controls and rates hold for it too. It sends to the worker only (the factory file's
+# empty rtp_extra_clients): robotdog takes the front camera.
+# One file per camera, because rclrs matches only a bare /** key.
+/**:
+  ros__parameters:
+    device: "/dev/syncai/camera1"
+    # The WebRTC worker's second camera (its VIDEO_RTP_IN_PORT_2).
+    rtp_port: 5018
