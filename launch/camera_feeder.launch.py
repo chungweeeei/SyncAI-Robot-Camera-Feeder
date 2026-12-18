@@ -1,6 +1,6 @@
 # Launch the syncai_camera_feeder node — the sole opener of /dev/syncai/camera0, fanning its MJPEG
-# stream out to the WebRTC worker (RTP/JPEG on 127.0.0.1) and to ROS (image_raw/compressed). See
-# PROPOSAL.md for the design. On a robot_model in MODEL_CAMERAS (the M20) the cameras are RTSP
+# stream out to the WebRTC worker (RTP/JPEG on 127.0.0.1) and to ROS (image_raw/compressed). On a
+# robot_model in MODEL_CAMERAS (the M20) the cameras are RTSP
 # streams instead, one node per camera under <robot_id>/<camera>.
 #
 # robot_id is read from the system config INI at launch time (same convention as
@@ -71,7 +71,7 @@ def camera_node(namespace, params, overrides):
     # bare /** key (rclrs does not expand /**/syncai_camera_feeder-style wildcards).
     #
     # respawn: this node is the only thing holding the camera, so if it dies both the WebRTC view
-    # and the recorded topic go dark until it is back (PROPOSAL.md §8 item 3).
+    # and the recorded topic go dark until it is back.
     return Node(
         package="syncai_camera_feeder",
         executable="camera_feeder_node",
