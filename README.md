@@ -19,7 +19,7 @@ while `image_raw/compressed` stays the camera's own JPEG, teed off before the de
 blocks (`jpeg_codec: auto`); elsewhere they fall back to `jpegdec` / `jpegenc`:
 
 ```
-v4l2src (MJPEG @60) ── rate limit @30 ── tee ─┬─ appsink ─► image_raw/compressed (+ camera_info)
+v4l2src (MJPEG @60) ── rate limit @10 ── tee ─┬─ appsink ─► image_raw/compressed (+ camera_info)
                                               └─ nvv4l2decoder ─ nvvidconv (I420) ── appsink ─┐
                                                         <robot_id>/livox/imu ─┤ warp by the orientation at capture time (Rust)
                        appsrc ── nvjpegenc ── tee ─┬─ rtpjpegpay ─ udpsink ◄──────────────────┘
@@ -40,7 +40,7 @@ rear one not yet run.
 
 | Direction | Name | Type / format | Notes |
 |---|---|---|---|
-| Publish | `image_raw/compressed` | `sensor_msgs/CompressedImage`, `format: jpeg` | 30 Hz (`ros_framerate`); SensorData QoS (best effort, keep last 5), as `vizionsdk_ros2` published it. The camera's own JPEG in both modes |
+| Publish | `image_raw/compressed` | `sensor_msgs/CompressedImage`, `format: jpeg` | 10 Hz (`ros_framerate`, one value for every camera); SensorData QoS (best effort, keep last 5), as `vizionsdk_ros2` published it. The camera's own JPEG in both modes |
 | Publish | `image_stabilized/compressed` | `sensor_msgs/CompressedImage`, `format: jpeg` | Only with `stabilize` on: the warped, zoomed frames the WebRTC worker gets, at `ros_framerate`, same QoS. No `camera_info` describes them |
 | Publish | `camera_info` | `sensor_msgs/CameraInfo` | Once at start, latched (reliable, transient local, depth 1); only with a valid `camera_info_file`. Describes `image_raw/compressed` |
 | Subscribe | `livox/imu` (`imu_topic`) | `sensor_msgs/Imu` | Only with `stabilize` on (off by default). The launch remaps it to `<robot_id>/livox/imu`, the robot's IMU, out of the camera's namespace |
@@ -50,7 +50,7 @@ rear one not yet run.
 - **Nothing is decoded** (by default). The camera's JPEG bytes go to both branches untouched, each
   behind its own leaky queue so neither consumer can stall the capture or the other.
 - **Stabilization** (`stabilize: true`, off by default) decodes, warps and re-encodes every frame
-  at `ros_framerate` for the WebRTC view, which then runs at 30 fps, and for
+  at `ros_framerate` for the WebRTC view, which then runs at 10 fps, and for
   `image_stabilized/compressed`. `image_raw/compressed` is still the camera's own JPEG: a warped
   frame is a virtual camera rotated away from the physical one by a different few degrees every
   frame and magnified by `zoom`, so a consumer that projects lidar points into the image with
@@ -116,8 +116,9 @@ rear one not yet run.
   - With `stabilize` on, the warp's IMU time offset keeps assuming the configured exposure (one
     warning); `image_raw/compressed` is unaffected.
   - Not yet run against the camera: that the sensor follows a mid-stream change, how many frames
-    it takes, and the frame rate over minutes of manual exposure (the charger saw it step down
-    to 30 Hz through `vizion-ctl`, cause unknown) are still to be measured on robot01.
+    it takes, and the capture rate over minutes of manual exposure (the charger saw it step down
+    from 60 to 30 Hz through `vizion-ctl`, cause unknown; ROS stays at 10 Hz either way) are
+    still to be measured on robot01.
 - **On any pipeline error the node exits** and the launch file respawns it. A `device` that does
   not exist at start (a G23 without its rear camera, or one unplugged) is waited for instead,
   checked every 5 s, with one warning; the node serves no parameters until it appears.
@@ -160,8 +161,9 @@ source or send to the same port.
 ### The G23
 
 Two TechNexion VCS-AR0234-C, told apart by the udev rules' serial match, both at the factory
-file's 1280x720@60 MJPEG with its ISP controls. `exposure_override_us` reaches each camera's own
-node; `syncai_landmark_detection` drives the front one's. A G23 calibrated before the rear camera
+file's 1280x720@60 MJPEG with its ISP controls, and on ROS at its 10 Hz (every sixth frame).
+`exposure_override_us` reaches each camera's own node; `syncai_landmark_detection` drives the
+front one's. A G23 calibrated before the rear camera
 came has its intrinsics as `camera0.yaml`: rename it to `camera_front.yaml`, or the front camera
 streams without `camera_info`. A G23 without the rear camera runs its node anyway: it waits for
 `/dev/syncai/camera1` and sends nothing.
@@ -174,8 +176,9 @@ streams without `camera_info`. A G23 without the rear camera runs its node anywa
   M20 files do not run in the Dev Container.
 - `h265parse config-interval=-1` is required: `nvv4l2decoder` joining the stream mid-GOP
   otherwise never outputs a frame.
-- RTP keeps the stream's 30 fps; ROS gets `ros_framerate` 10. Measured on m20_103's front
-  camera: ~28 fps RTP, 8-10 Hz ROS, frames 10-30 ms old at a subscriber.
+- RTP keeps the stream's 30 fps; ROS gets every third frame at the factory `ros_framerate`, 10.
+  Measured on m20_103's front camera: ~28 fps RTP, 8-10 Hz ROS, frames 10-30 ms old at a
+  subscriber.
 - With no `v4l2src` the ISP controls are not written and `exposure_override_us` has no effect.
 
 **This repo is itself a single colcon package** (`package.xml` / `Cargo.toml` live at the root),
