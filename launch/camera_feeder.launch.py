@@ -66,7 +66,7 @@ def read_robot_model(config_path: str) -> str:
     return model
 
 
-def camera_node(namespace, params, overrides):
+def camera_node(namespace, params, overrides, remappings):
     # No `name=`: the node is constructed as "syncai_camera_feeder", and the params file uses a
     # bare /** key (rclrs does not expand /**/syncai_camera_feeder-style wildcards).
     #
@@ -80,6 +80,7 @@ def camera_node(namespace, params, overrides):
         respawn=True,
         respawn_delay=2.0,
         parameters=[*params, overrides],
+        remappings=remappings,
     )
 
 
@@ -118,7 +119,10 @@ def launch_setup(context, *args, **kwargs):
             f"robot_model '{robot_model}': camera '{camera}' at /{namespace} "
             f"with {model_file}, camera_info from {camera_info_file}"
         )
-        nodes.append(camera_node(namespace, [params_file, model_file], overrides))
+        # The IMU is the robot's, not the camera's: livox/imu would otherwise resolve under
+        # <robot_id>/<camera>, where nothing publishes it.
+        remappings = [("livox/imu", f"/{robot_id}/livox/imu")]
+        nodes.append(camera_node(namespace, [params_file, model_file], overrides, remappings))
     return nodes
 
 

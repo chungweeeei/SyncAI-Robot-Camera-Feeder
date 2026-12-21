@@ -100,8 +100,9 @@
     # the pipeline is the untouched MJPEG passthrough above. Leave it off until fx/fy/cx/cy and
     # imu_to_camera_rpy_deg are calibrated.
     stabilize: false
-    # sensor_msgs/Imu, relative so it is <robot_id>/livox/imu: the lidar's IMU (200 Hz, hardware
-    # stamped). Only rotation is used, so any IMU rigidly mounted with the camera will do.
+    # sensor_msgs/Imu: the lidar's IMU (200 Hz, hardware stamped). Relative, so it would resolve
+    # under the camera's <robot_id>/<camera>; the launch remaps it to <robot_id>/livox/imu. Only
+    # rotation is used, so any IMU rigidly mounted with the camera will do.
     imu_topic: "livox/imu"
     # true: samples are placed on the timeline by header.stamp (which must be in the same time base
     # as this node's clock). false: by this node's clock when the sample arrives.

@@ -156,7 +156,10 @@ and where the `extra-controls` string is rendered.
 **Failure handling is "exit and respawn", deliberately.** Any bus ERROR or EOS (device held by
 another process, `not-negotiated`, camera unplugged) ends the process with code 1, and the launch
 file's `respawn=True` restarts it 2 s later. Do not add in-process pipeline rebuilding: a fresh
-process is the one restart that is certain to have released the V4L2 device.
+process is the one restart that is certain to have released the V4L2 device. A `device` that
+does not exist at start (a G23 without its rear camera) is waited for, polled every 5 s, before
+any pipeline is built (`wait_for_device`), rather than an exit and respawn every 2 s; until it
+appears the executor has not started, so the node serves no parameters.
 
 **Hardware JPEG on the stabilized path only.** The passthrough pipeline neither decodes nor
 encodes — JPEG bytes go from the camera to both branches untouched — so there is nothing to
@@ -242,9 +245,10 @@ The launch reads `[system] robot_model` (missing = `g23`) and starts one node pe
 with `params/models/<model>_<camera>.yaml` over the factory file — one file per camera, because
 rclrs matches only a bare `/**` key. It raises on a model with no entry and on a missing file,
 and logs each camera it starts. `frame_id` is `<robot_id>/<camera>_camera_optical_frame` and
-`camera_info_file` `config/calibration/<robot_id>/camera_<camera>.yaml`. What differs per camera
-is only parameter values, so a new model or camera is an entry and a file, never a launch
-branch; `test/test_model_params.py` checks the two against each other (no shared source or
+`camera_info_file` `config/calibration/<robot_id>/camera_<camera>.yaml`, and `livox/imu` is
+remapped to `/<robot_id>/livox/imu` (relative, it would resolve under the camera's namespace,
+where nothing publishes it). What differs per camera is only parameter values, so a new model or
+camera is an entry and a file, never a launch branch; `test/test_model_params.py` checks the two against each other (no shared source or
 port within a model, no unknown key, no orphan file).
 
 The G23 files set `device` (`/dev/syncai/camera0` front, `camera1` rear) and `rtp_port` (5008 /
