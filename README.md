@@ -3,12 +3,12 @@
 The ROS 2 package `syncai_camera_feeder`, written with [`ros2_rust`](https://github.com/ros2-rust/ros2_rust)
 (`rclrs` 0.8) and GStreamer, plus a Docker environment for developing it on its own.
 
-It is the single owner of `/dev/syncai/camera0`, so the WebRTC worker and ROS can stream the same
-camera at the same time:
+It is the single owner of each of the robot's cameras, one node per camera, so the WebRTC worker
+and ROS can stream the same camera at the same time. One camera's node (the G23's front one):
 
 ```
 /dev/syncai/camera0 ── v4l2src (MJPEG 1280x720@60) ── tee ─┬─ rtpjpegpay ─ udpsink 127.0.0.1:5008 ──► WebRTC worker
-                                                           └─ appsink ─► <robot_id>/image_raw/compressed ──► ros2 bag record
+                                                           └─ appsink ─► <robot_id>/front/image_raw/compressed ──► ros2 bag record
 ```
 
 With `stabilize: true` the WebRTC branch is fed by a gyro-stabilized image instead
@@ -29,10 +29,12 @@ v4l2src (MJPEG @60) ── rate limit @30 ── tee ─┬─ appsink ─► im
 The design and the alternatives that were rejected (v4l2loopback, shm, the worker as owner) were in
 `PROPOSAL.md` (Chinese), removed in `5f21fc6`; `git show 5f21fc6^:PROPOSAL.md` reads it.
 
-**Status:** runs on the G23 (robot01) against `/dev/syncai/camera0`, started by
-SyncAI-Robot-Workspace's nav, mapping and calibration sessions. On the Lynx M20 it reads the
-perception board's RTSP streams instead (see "The robot model" below): the front camera measured
-on m20_103 on 2026-12-17, the rear one not yet run.
+**Status:** started by SyncAI-Robot-Workspace's nav, mapping and calibration sessions, one node
+per camera of the robot model (see "The robot model" below). On the G23 the front camera
+(`/dev/syncai/camera0`) has run on robot01 since 2026-10; the rear one (`/dev/syncai/camera1`)
+was added on 2026-12-18 and has not run under this launch yet. On the Lynx M20 it reads the
+perception board's RTSP streams instead: the front camera measured on m20_103 on 2026-12-17, the
+rear one not yet run.
 
 ## The node
 
@@ -41,7 +43,8 @@ on m20_103 on 2026-12-17, the rear one not yet run.
 | Publish | `image_raw/compressed` | `sensor_msgs/CompressedImage`, `format: jpeg` | 30 Hz (`ros_framerate`); SensorData QoS (best effort, keep last 5), as `vizionsdk_ros2` published it. The camera's own JPEG in both modes |
 | Publish | `image_stabilized/compressed` | `sensor_msgs/CompressedImage`, `format: jpeg` | Only with `stabilize` on: the warped, zoomed frames the WebRTC worker gets, at `ros_framerate`, same QoS. No `camera_info` describes them |
 | Publish | `camera_info` | `sensor_msgs/CameraInfo` | Once at start, latched (reliable, transient local, depth 1); only with a valid `camera_info_file`. Describes `image_raw/compressed` |
-| Send | `udp://127.0.0.1:5008` | RTP/JPEG (RFC 2435), payload type 26 | 60 Hz (`framerate`), for the WebRTC worker's `rtpjpeg` source; stabilized at `ros_framerate` with `stabilize` on |
+| Subscribe | `livox/imu` (`imu_topic`) | `sensor_msgs/Imu` | Only with `stabilize` on (off by default). The launch remaps it to `<robot_id>/livox/imu`, the robot's IMU, out of the camera's namespace |
+| Send | `udp://127.0.0.1:<rtp_port>` | RTP/JPEG (RFC 2435), payload type 26 | 60 Hz (`framerate`), for the WebRTC worker's `rtpjpeg` source: 5008 the first camera (`VIDEO_RTP_IN_PORT`), 5018 the second (`VIDEO_RTP_IN_PORT_2`); stabilized at `ros_framerate` with `stabilize` on |
 | Send | each of `rtp_extra_clients` | the same RTP/JPEG packets | Empty by default. For another GStreamer receiver beside the worker: the branch becomes `multiudpsink`, payloaded once; see below |
 
 - **Nothing is decoded** (by default). The camera's JPEG bytes go to both branches untouched, each
@@ -77,8 +80,9 @@ on m20_103 on 2026-12-17, the rear one not yet run.
   (`src/camera_feeder_node/rate_limit.rs`); `videorate`, which did it until 2026-10-16, put
   every stamp up to 16.7 ms early, so stamps in bags recorded before then are biased.
 - **`camera_info`** comes from the YAML `camera_calibration` writes (`ost.yaml`), read once at
-  start. The launch file looks for it at `~/robot_ws/config/calibration/<robot_id>/camera0.yaml`
-  (`camera_info_file:=` overrides it), since intrinsics belong to one physical camera. A missing
+  start. The launch file looks for it at
+  `~/robot_ws/config/calibration/<robot_id>/camera_<camera>.yaml`, since intrinsics belong to one
+  physical camera. A missing
   or malformed file, or one calibrated at another resolution, publishes no `camera_info` and
   warns. The images go on in every case. `stabilize` does not change it, since it describes
   `image_raw/compressed`, which is unwarped in both modes. It is **published once and latched**,
@@ -92,8 +96,8 @@ on m20_103 on 2026-12-17, the rear one not yet run.
 - **The exposure can be overridden while streaming** with `exposure_override_us` (microseconds;
   0 = none, back to the configured `auto_exposure` / `exposure_time`):
   ```bash
-  ros2 param set /<robot_id>/syncai_camera_feeder exposure_override_us 4000
-  ros2 param set /<robot_id>/syncai_camera_feeder exposure_override_us 0
+  ros2 param set /<robot_id>/front/syncai_camera_feeder exposure_override_us 4000
+  ros2 param set /<robot_id>/front/syncai_camera_feeder exposure_override_us 0
   ```
   `syncai_landmark_detection`'s ArUco detector is its caller: auto exposure meters the whole frame
   and stops at 8333 µs, so the dock's marker (0.4 % of the frame) burns out, and the detector,
@@ -114,7 +118,9 @@ on m20_103 on 2026-12-17, the rear one not yet run.
   - Not yet run against the camera: that the sensor follows a mid-stream change, how many frames
     it takes, and the frame rate over minutes of manual exposure (the charger saw it step down
     to 30 Hz through `vizion-ctl`, cause unknown) are still to be measured on robot01.
-- **On any pipeline error the node exits** and the launch file respawns it.
+- **On any pipeline error the node exits** and the launch file respawns it. A `device` that does
+  not exist at start (a G23 without its rear camera, or one unplugged) is waited for instead,
+  checked every 5 s, with one warning; the node serves no parameters until it appears.
 - **Another GStreamer receiver** gets the RTP stream through `rtp_extra_clients`
   (`"127.0.0.1:5010"`, comma-separated for more), never by opening the camera or by binding the
   worker's 5008 (unicast: a second socket there takes packets from the worker instead of copying
@@ -132,16 +138,35 @@ Parameters (all read-only but `exposure_override_us`) are documented in
 
 ## The robot model
 
-The launch reads `[system] robot_model` from the instance INI (missing = `g23`, with a warning).
-The G23 runs the one node above. A model in the launch's `MODEL_CAMERAS` has no V4L2 camera on
-this host and runs **one node per camera** instead, each with
-`params/models/<model>_<camera>.yaml` laid over the factory file; the launch refuses a camera with
-no file. Today that is the M20:
+The launch reads `[system] robot_model` from the instance INI (missing = `g23`, with a warning)
+and runs **one node per camera** in its `MODEL_CAMERAS`, each under `<robot_id>/<camera>` with
+`params/models/<model>_<camera>.yaml` laid over the factory file. It refuses a model with no
+entry there and a camera with no file, and logs each camera it starts. Every camera gets
+`frame_id` `<robot_id>/<camera>_camera_optical_frame` and its `camera_info` from
+`config/calibration/<robot_id>/camera_<camera>.yaml`, and `livox/imu` is remapped to the robot's
+`<robot_id>/livox/imu`.
 
-| Camera | Namespace | RTSP source | RTP port | `frame_id` | `camera_info` file |
-|---|---|---|---|---|---|
-| front | `<robot_id>/front` | `rtsp://10.21.31.103:8554/video1` | 5008 | `<robot_id>/front_camera_optical_frame` | `config/calibration/<robot_id>/camera_front.yaml` |
-| rear | `<robot_id>/rear` | `rtsp://10.21.31.103:8554/video2` | 5018 | `<robot_id>/rear_camera_optical_frame` | `config/calibration/<robot_id>/camera_rear.yaml` |
+| Model | Camera | Source | RTP to |
+|---|---|---|---|
+| g23 | front | `/dev/syncai/camera0` (V4L2) | 5008, and 5010 (robotdog) |
+| g23 | rear | `/dev/syncai/camera1` (V4L2) | 5018 |
+| m20 | front | `rtsp://10.21.31.103:8554/video1` | 5008 |
+| m20 | rear | `rtsp://10.21.31.103:8554/video2` | 5018 |
+
+`test/test_model_params.py` holds the table and the files together: every camera has its file,
+a model file sets only keys the factory file has, and no two cameras of a model open the same
+source or send to the same port.
+
+### The G23
+
+Two TechNexion VCS-AR0234-C, told apart by the udev rules' serial match, both at the factory
+file's 1280x720@60 MJPEG with its ISP controls. `exposure_override_us` reaches each camera's own
+node; `syncai_landmark_detection` drives the front one's. A G23 calibrated before the rear camera
+came has its intrinsics as `camera0.yaml`: rename it to `camera_front.yaml`, or the front camera
+streams without `camera_info`. A G23 without the rear camera runs its node anyway: it waits for
+`/dev/syncai/camera1` and sends nothing.
+
+### The M20
 
 - Each stream is H.265 1280x720 at 30 fps from the perception board. The `source_override`
   depays it, decodes on `nvv4l2decoder` and encodes JPEG with `nvjpegenc`. That needs the L4T
@@ -152,7 +177,6 @@ no file. Today that is the M20:
 - RTP keeps the stream's 30 fps; ROS gets `ros_framerate` 10. Measured on m20_103's front
   camera: ~28 fps RTP, 8-10 Hz ROS, frames 10-30 ms old at a subscriber.
 - With no `v4l2src` the ISP controls are not written and `exposure_override_us` has no effect.
-- The `camera_info_file:=` launch argument is ignored on such a model.
 
 **This repo is itself a single colcon package** (`package.xml` / `Cargo.toml` live at the root),
 laid out like SyncAI-Robot-State and SyncAI-Robot-Driver-Manager, and is pulled into

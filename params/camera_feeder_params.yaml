@@ -1,6 +1,8 @@
-# Parameters for the syncai_camera_feeder node. All but exposure_override_us are read once at
-# startup (read-only): the pipeline is built from them, so `ros2 param set` is rejected rather
-# than silently ignored.
+# Parameters for the syncai_camera_feeder node: the factory values every camera starts from. The
+# launch lays params/models/<robot_model>_<camera>.yaml over them, one node per camera, and those
+# files set what differs per camera (device or source, rtp_port, extra receivers). All but
+# exposure_override_us are read once at startup (read-only): the pipeline is built from them, so
+# `ros2 param set` is rejected rather than silently ignored.
 #
 # The key is a bare /** because rclrs only matches a params-file key that is exactly "/**" or
 # exactly the node's fully-qualified name, with NO wildcard expansion (see SyncAI-Robot-State's
@@ -9,7 +11,8 @@
 /**:
   ros__parameters:
     # The udev symlink from syncai_sys_manager, not /dev/videoN (whose numbering follows probe
-    # order).
+    # order). Each camera's model file names its own; this one is for running the node without
+    # the launch.
     device: "/dev/syncai/camera0"
     # One resolution for the whole system. The pair must be one the sensor advertises
     # (`v4l2-ctl -d /dev/syncai/camera0 --list-formats-ext`); the AR0234 offers only 60 and 120 fps
@@ -17,7 +20,8 @@
     width: 1280
     height: 720
     framerate: 60
-    # RTP/JPEG to the WebRTC worker; must match the worker's VIDEO_RTP_IN_PORT.
+    # RTP/JPEG to the WebRTC worker; must match the worker's VIDEO_RTP_IN_PORT, or
+    # VIDEO_RTP_IN_PORT_2 for a model's second camera, whose model file sets its own port.
     rtp_host: "127.0.0.1"
     rtp_port: 5008
     # Further receivers of the same RTP/JPEG stream, as "host:port,host:port" (IPv4 or a name, no
@@ -29,13 +33,14 @@
     #   udpsrc port=5010 caps="application/x-rtp,media=video,encoding-name=JPEG,payload=26,clock-rate=90000"
     #     ! rtpjitterbuffer ! rtpjpegdepay ! jpegdec ! ...
     # A bad entry is skipped with a warning; the others, and the worker, keep their stream.
+    # Empty here so that a receiver gets only the camera whose model file names it.
     rtp_extra_clients: ""
     # Rate of image_raw/compressed. A lower positive rate drops frames on the ROS branch only, by
     # PTS, and the frames it keeps carry their own capture stamps (videorate, which did this until
     # 2026-10-16, restamped them up to a capture period early); the RTP branch stays at
     # `framerate`. 0 publishes every captured frame.
     ros_framerate: 30
-    # Overridden by the launch file with <robot_id>/camera_optical_frame.
+    # Overridden by the launch file with <robot_id>/<camera>_camera_optical_frame.
     frame_id: "camera_optical_frame"
     # Empty on the robot. On a machine without the camera, a GStreamer fragment producing
     # image/jpeg that replaces the v4l2src head (the ISP controls below are then not applied), e.g.
@@ -48,8 +53,8 @@
     # transient local; subscribe transient local to get it after the fact): the YAML
     # camera_calibration writes (ost.yaml), as it comes out. Empty publishes no
     # camera_info. The launch file sets it to the robot's own copy,
-    # ~/robot_ws/config/calibration/<robot_id>/camera0.yaml, because intrinsics belong to one
-    # physical camera, not to this package. A missing or malformed file, or one calibrated at
+    # ~/robot_ws/config/calibration/<robot_id>/camera_<camera>.yaml, because intrinsics belong to
+    # one physical camera, not to this package. A missing or malformed file, or one calibrated at
     # another resolution than width x height, publishes none, with a warning; the images go on
     # either way. It describes image_raw/compressed, which is the camera's own JPEG whether
     # stabilize is on or off; image_stabilized/compressed has no calibration.
@@ -72,7 +77,7 @@
     # this file is a camera that is manual from boot, and the detector's 0 then gives back the two
     # parameters above, not this value. A detector that died mid-charge leaves its last exposure
     # until this node restarts or someone runs
-    #   ros2 param set /<robot_id>/syncai_camera_feeder exposure_override_us 0
+    #   ros2 param set /<robot_id>/front/syncai_camera_feeder exposure_override_us 0
     exposure_override_us: 0
     # Manual white balance at 5200 K: auto settles distinctly blue under the lab's fluorescent
     # lighting, and retunes as the frame fills with a coloured wall.
@@ -95,8 +100,9 @@
     # the pipeline is the untouched MJPEG passthrough above. Leave it off until fx/fy/cx/cy and
     # imu_to_camera_rpy_deg are calibrated.
     stabilize: false
-    # sensor_msgs/Imu, relative so it is <robot_id>/livox/imu: the lidar's IMU (200 Hz, hardware
-    # stamped). Only rotation is used, so any IMU rigidly mounted with the camera will do.
+    # sensor_msgs/Imu: the lidar's IMU (200 Hz, hardware stamped). Relative, so it would resolve
+    # under the camera's <robot_id>/<camera>; the launch remaps it to <robot_id>/livox/imu. Only
+    # rotation is used, so any IMU rigidly mounted with the camera will do.
     imu_topic: "livox/imu"
     # true: samples are placed on the timeline by header.stamp (which must be in the same time base
     # as this node's clock). false: by this node's clock when the sample arrives.

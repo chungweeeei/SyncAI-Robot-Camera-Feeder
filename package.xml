@@ -3,7 +3,7 @@
 <package format="3">
   <name>syncai_camera_feeder</name>
   <version>0.1.0</version>
-  <description>Sole owner of /dev/syncai/camera0: fans its MJPEG stream out as localhost RTP/JPEG to the WebRTC worker and as sensor_msgs/CompressedImage to ROS</description>
+  <description>Sole owner of each of the robot's cameras, one node per camera: fans its MJPEG stream out as localhost RTP/JPEG to the WebRTC worker and as sensor_msgs/CompressedImage to ROS</description>
   <maintainer email="andy_tseng@syncrobotic.com">andy_tseng</maintainer>
   <license>Apache-2.0</license>
 
@@ -26,6 +26,10 @@
 
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+
+  <!-- test/test_model_params.py: the launch's camera table against the params files. -->
+  <test_depend>python3-pytest</test_depend>
+  <test_depend>python3-yaml</test_depend>
 
   <export>
     <build_type>ament_cargo</build_type>

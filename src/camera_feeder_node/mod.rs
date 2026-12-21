@@ -36,10 +36,12 @@ use warp_bridge::{SharedStamps, WarpTiming};
 
 /// Two seconds of IMU history at 200 Hz.
 const IMU_HISTORY: usize = 400;
+/// How often a missing camera device is looked for again.
+const DEVICE_POLL_PERIOD: Duration = Duration::from_secs(5);
 
 /// The sole opener of the camera: one capture pipeline whose MJPEG stream is teed to the WebRTC
 /// worker as RTP/JPEG and to ROS as `sensor_msgs/CompressedImage` on the relative topic
-/// `image_raw/compressed` (so `<robot_id>/image_raw/compressed`).
+/// `image_raw/compressed` (so `<robot_id>/<camera>/image_raw/compressed` under the launch).
 ///
 /// With a `camera_info_file`, the calibration is published once on `camera_info`, latched
 /// (reliable + transient local), rather than beside every image: it never changes while the node
@@ -82,6 +84,12 @@ pub struct CameraFeederNode {
 impl CameraFeederNode {
     pub fn new(node: Node) -> Result<Self, Box<dyn Error>> {
         let (parameters, config) = Parameters::declare(&node)?;
+
+        // A model's table names every camera it may carry, and a robot may lack one (a G23 with no
+        // rear camera): wait for the device rather than fail, exit and respawn every 2 s.
+        if config.pipeline.source_override.trim().is_empty() {
+            wait_for_device(&node, &config.pipeline.device);
+        }
 
         // SensorData QoS, the same as vizionsdk_ros2's publisher of this topic, so existing
         // subscribers keep matching. A best-effort publisher cannot satisfy a RELIABLE
@@ -352,6 +360,27 @@ fn appsink(pipeline: &gst::Pipeline, name: &str) -> Result<gst_app::AppSink, Box
         .by_name(name)
         .and_then(|element| element.downcast::<gst_app::AppSink>().ok())
         .ok_or_else(|| format!("the pipeline has no appsink named {name}").into())
+}
+
+/// Blocks until `device` exists. A missing udev symlink is a camera this robot does not have or
+/// one that is unplugged; the pipeline is built only once it is there, so nothing is rebuilt.
+fn wait_for_device(node: &Node, device: &str) {
+    let path = std::path::Path::new(device);
+    if path.exists() {
+        return;
+    }
+    log_warn!(
+        node.logger(),
+        "[CameraFeederNode] {device} does not exist (no such camera on this robot, or unplugged); \
+         waiting for it"
+    );
+    while !path.exists() {
+        std::thread::sleep(DEVICE_POLL_PERIOD);
+    }
+    log_info!(
+        node.logger(),
+        "[CameraFeederNode] {device} appeared; starting"
+    );
 }
 
 /// PLAYING, or back to NULL so the device is released before the process exits for respawn.

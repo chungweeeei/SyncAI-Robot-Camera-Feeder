@@ -31,3 +31,7 @@ cd src/syncai_camera_feeder
 cargo clippy --target-dir /workspace/build/.clippy --all-targets -- -D warnings
 
 cargo test --target-dir /workspace/build/.clippy
+
+# The robot models' camera table and params files (ROS-free; PyYAML comes with ROS). No plugin
+# autoload: ROS's launch_testing plugin does not load under the image's pip-upgraded pytest.
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q test
