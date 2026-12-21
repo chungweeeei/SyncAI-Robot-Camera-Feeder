@@ -39,7 +39,10 @@
     # PTS, and the frames it keeps carry their own capture stamps (videorate, which did this until
     # 2026-10-16, restamped them up to a capture period early); the RTP branch stays at
     # `framerate`. 0 publishes every captured frame.
-    ros_framerate: 30
+    # Every camera of every model runs at this one value. The ArUco detector's frame counts and
+    # the charging approach depend on it: retune them when it changes. It must divide
+    # `framerate`, or the kept frames come at uneven gaps (test/test_model_params.py).
+    ros_framerate: 10
     # Overridden by the launch file with <robot_id>/<camera>_camera_optical_frame.
     frame_id: "camera_optical_frame"
     # Empty on the robot. On a machine without the camera, a GStreamer fragment producing
@@ -98,7 +101,9 @@
     # projecting lidar points into it with camera_info and TF (the semantic mapping) would
     # misplace them. Until 2026-10-20 both branches carried the warped image. Off (the default),
     # the pipeline is the untouched MJPEG passthrough above. Leave it off until fx/fy/cx/cy and
-    # imu_to_camera_rpy_deg are calibrated.
+    # imu_to_camera_rpy_deg are calibrated. At the factory ros_framerate the console's view drops
+    # to 10 fps with it on, and the smoothing below was fitted at 30 fps: a camera that turns it
+    # on sets its own ros_framerate.
     stabilize: false
     # sensor_msgs/Imu: the lidar's IMU (200 Hz, hardware stamped). Relative, so it would resolve
     # under the camera's <robot_id>/<camera>; the launch remaps it to <robot_id>/livox/imu. Only

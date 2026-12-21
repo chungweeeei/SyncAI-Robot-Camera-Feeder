@@ -58,6 +58,15 @@ def rtp_destinations(params):
     return [f"{params['rtp_host']}:{params['rtp_port']}", *extra]
 
 
+def ros_rate(params):
+    """The rate image_raw/compressed runs at, as parameters.rs's ros_rate resolves it."""
+    capture_rate = params["framerate"]
+    requested_rate = params["ros_framerate"]
+    if requested_rate <= 0 or requested_rate >= capture_rate:
+        return capture_rate
+    return requested_rate
+
+
 MODEL_CAMERAS = read_model_cameras()
 CAMERAS = [(model, camera) for model, cameras in MODEL_CAMERAS.items() for camera in cameras]
 
@@ -95,6 +104,14 @@ def test_cameras_of_a_model_send_to_different_ports(model):
         for destination in rtp_destinations(effective_params(model, camera))
     ]
     assert len(destinations) == len(set(destinations))
+
+
+@pytest.mark.parametrize("model, camera", CAMERAS)
+def test_ros_rate_divides_the_capture_rate(model, camera):
+    # The rate limit keeps frames by PTS, so 60 -> 25 alternates 33 and 50 ms gaps, and a
+    # consumer tuned for one period (the ArUco detector, the charging approach) sees jitter.
+    params = effective_params(model, camera)
+    assert params["framerate"] % ros_rate(params) == 0
 
 
 def test_every_model_file_belongs_to_a_camera():

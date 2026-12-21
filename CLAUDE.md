@@ -71,7 +71,7 @@ The stabilized path runs in the Dev Container too (`stabilize:=true` plus the sa
 
 ```bash
 ros2 topic pub -r 200 /default_robot/livox/imu sensor_msgs/msg/Imu "{header: {frame_id: livox_frame}, angular_velocity: {z: 0.3}, linear_acceleration: {z: 1.0}}"
-# expect image_raw/compressed at 30 Hz, the RTP receiver at ~30 fps, a "stabilizing" log line, and a
+# expect image_raw/compressed at 10 Hz, the RTP receiver at ~10 fps, a "stabilizing" log line, and a
 # throttled "no IMU samples" warning (with the stream continuing) once the publisher is stopped
 ``` On the robot, add `--device=/dev/syncai/camera0` to
 `runArgs` in `devcontainer.json` (it is not there by default because Docker refuses to start a
@@ -248,8 +248,11 @@ and logs each camera it starts. `frame_id` is `<robot_id>/<camera>_camera_optica
 `camera_info_file` `config/calibration/<robot_id>/camera_<camera>.yaml`, and `livox/imu` is
 remapped to `/<robot_id>/livox/imu` (relative, it would resolve under the camera's namespace,
 where nothing publishes it). What differs per camera is only parameter values, so a new model or
-camera is an entry and a file, never a launch branch; `test/test_model_params.py` checks the two against each other (no shared source or
-port within a model, no unknown key, no orphan file).
+camera is an entry and a file, never a launch branch; `test/test_model_params.py` checks the two
+against each other (no shared source or port within a model, no unknown key, no orphan file, a
+ROS rate that divides the capture rate). `ros_framerate` is the factory file's 10 for every
+camera, so no model file sets it; the ArUco detector's frame counts and the charging approach
+depend on it.
 
 The G23 files set `device` (`/dev/syncai/camera0` front, `camera1` rear) and `rtp_port` (5008 /
 5018, the worker's `VIDEO_RTP_IN_PORT` / `_2`); the front one also sends to robotdog on 5010
@@ -257,7 +260,7 @@ The G23 files set `device` (`/dev/syncai/camera0` front, `camera1` rear) and `rt
 
 The M20 files set a `source_override` that pulls the perception board's H.265 RTSP stream and
 decodes / encodes on the L4T elements (no software fallback: they do not run in the Dev
-Container), `framerate` 30, `ros_framerate` 10 and a `rtp_port` per camera (5008 / 5018). Keep
+Container), `framerate` 30 and a `rtp_port` per camera (5008 / 5018). Keep
 `h265parse config-interval=-1`: without it `nvv4l2decoder` joining mid-GOP never outputs a
 frame. No `v4l2src` means no ISP controls and no effect from `exposure_override_us`.
 

@@ -9,8 +9,8 @@
     # stream mid-GOP otherwise stalls for good (m20_103, 2026-12-17). The ISP controls in the
     # factory file are not written: there is no v4l2src, and exposure_override_us has no effect.
     source_override: "rtspsrc location=rtsp://10.21.31.103:8554/video2 protocols=tcp latency=50 ! rtph265depay ! h265parse config-interval=-1 ! nvv4l2decoder ! nvvidconv ! video/x-raw,format=I420 ! nvjpegenc"
-    # The stream's own rate, which the RTP branch keeps; ROS gets every third frame.
+    # The stream's own rate, which the RTP branch keeps; ROS gets every third frame at the factory
+    # ros_framerate.
     framerate: 30
-    ros_framerate: 10
     # The WebRTC worker's input for this camera.
     rtp_port: 5018
