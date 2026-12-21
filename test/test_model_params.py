@@ -3,7 +3,7 @@
 ROS-free (PyYAML and pytest only): MODEL_CAMERAS is read out of the launch file's source rather
 than imported, so this runs wherever Python does. Run from the repo root:
 
-    python3 -m pytest -q test
+    PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q test
 """
 
 import ast
