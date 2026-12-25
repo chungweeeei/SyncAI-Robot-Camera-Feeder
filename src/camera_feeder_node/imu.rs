@@ -39,13 +39,10 @@ pub struct MahonyGains {
 /// heading is gyro-only and drifts freely, which is fine for stabilization — the smoother follows
 /// the drift and only the *difference* between the raw and smoothed orientation reaches the image.
 ///
-/// The same holds for tilt, so the accelerometer term is not there for an absolute horizon (the
-/// warp never uses one) but to keep slow gyro drift bounded, and its gain should be small. The
-/// correction low-passes the accelerometer's apparent tilt with a corner at `kp / 2π`, and a
-/// walking robot's fore-aft accelerations *are* apparent tilt at the gait frequency, and what the
-/// filter lets in is shake the stabilizer then adds to the image. Replayed on the dp1f_with_image
-/// bag (`tools/eis_fit.py filters`), kp 0.5 added 2.0 px RMS of vertical gait-band shake at the
-/// zoomed focal length — as much as the low-pass left of the real shake — and kp 0.05 0.2 px.
+/// The same holds for tilt, so the accelerometer term is there only to bound slow gyro drift, and
+/// its gain should be small: a walking robot's fore-aft accelerations look like tilt at the gait
+/// frequency, and what the filter lets in is shake the stabilizer adds to the image (measured in
+/// docs/stabilization-tuning.md).
 #[derive(Clone, Debug)]
 pub struct Mahony {
     /// world_from_body.
@@ -200,23 +197,20 @@ impl ImuBuffer {
         if !finite {
             return false;
         }
-        let q = match self.history.back() {
-            Some(previous) if sample.stamp_ns <= previous.stamp_ns => return false,
-            Some(previous) => {
-                let gap = sample.stamp_ns - previous.stamp_ns;
-                if gap > RESET_GAP_NS {
-                    self.filter.restart(sample.accel_m_s2);
-                    self.history.clear();
-                    // The first sample after a gap only sets the time base (and the tilt).
-                    self.filter.orientation()
-                } else {
-                    let dt_s = gap as f64 / 1e9;
-                    self.filter
-                        .update(sample.gyro_rad_s, Some(sample.accel_m_s2), dt_s)
-                }
+        let gap = self
+            .history
+            .back()
+            .map(|previous| sample.stamp_ns.saturating_sub(previous.stamp_ns));
+        let q = match gap {
+            Some(gap) if gap <= 0 => return false,
+            Some(gap) if gap <= RESET_GAP_NS => {
+                self.filter
+                    .update(sample.gyro_rad_s, Some(sample.accel_m_s2), gap as f64 / 1e9)
             }
-            None => {
+            // The first sample ever, or after a long gap: it only sets the time base and the tilt.
+            _ => {
                 self.filter.restart(sample.accel_m_s2);
+                self.history.clear();
                 self.filter.orientation()
             }
         };

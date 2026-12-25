@@ -1,4 +1,5 @@
 use rclrs::*;
+use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,27 +20,20 @@ const DEFAULT_RTP_HOST: &str = "127.0.0.1";
 // The WebRTC worker's VIDEO_RTP_IN_PORT; the two must agree.
 const DEFAULT_RTP_PORT: u16 = 5008;
 const DEFAULT_FRAME_ID: &str = "camera_optical_frame";
-// Half the capture rate: the ROS topic does not need what the operator's live view does, and
-// halving it halves the DDS traffic and whatever records the topic. The RTP branch stays at
-// `framerate`.
-const DEFAULT_ROS_FRAMERATE: u32 = 30;
+// What the ArUco detector and the charging approach are tuned for; see the params file.
+const DEFAULT_ROS_FRAMERATE: u32 = 10;
 
-// Stabilization. The IMU is the lidar's (relative topic, so `<robot_id>/livox/imu`).
+// Stabilization. How the values were fitted: docs/stabilization-tuning.md.
 const DEFAULT_IMU_TOPIC: &str = "livox/imu";
 /// Livox reports specific force in g; `sensor_msgs/Imu` is defined in m/s².
 const DEFAULT_ACCEL_SCALE: f64 = 9.806_65;
 /// The TF rotation parent = IMU (REP-103 body: x forward, y left, z up), child = optical frame
 /// (x right, y down, z forward).
 const DEFAULT_IMU_TO_CAMERA_RPY_DEG: [f64; 3] = [-90.0, 0.0, -90.0];
-// Per stage. Two stages at 0.35 s left 10.5 % of the vertical gait shake outside turns on the
-// dp1f_with_image bag and follow a steady pan 0.7 s behind; the single 0.5 s stage before them left
-// 17 % with 0.5 s of lag (see SmoothingOrder).
+// Per stage.
 const DEFAULT_SMOOTHING_TAU_S: f64 = 0.35;
 const DEFAULT_SMOOTHING_ORDER: i64 = 2;
-// Turn damping (see eis::TurnDamping). Replayed on the dp1f_with_image bag with `tools/eis_fit.py
-// filters`, reference 0.15 left 0.4 deg of the 5.6 deg the view slid on after a 0.5 rad/s turn,
-// for 1.28 px of vertical gait shake walking straight instead of 0.89. A reference of 0 turns it
-// off.
+// Turn damping (see eis::TurnDamping); a reference of 0 turns it off.
 const DEFAULT_TURN_RATE_TAU_S: f64 = 0.3;
 const DEFAULT_TURN_DEADBAND_RAD_S: f64 = 0.1;
 const DEFAULT_TURN_REFERENCE_RAD_S: f64 = 0.15;
@@ -49,9 +43,7 @@ const MAX_ZOOM: f64 = 2.0;
 const DEFAULT_MAX_IMU_WAIT_MS: f64 = 5.0;
 const MAX_IMU_WAIT_MS: f64 = 50.0;
 const MAX_IMU_TIME_OFFSET_MS: f64 = 500.0;
-// Small on purpose: the warp only uses relative rotation, and a larger gain feeds the gait's
-// fore-aft accelerations into the tilt (on the dp1f_with_image bag 0.5 added 2.0 px of vertical
-// gait-band shake, 0.05 0.2 px; see imu::Mahony).
+// Small on purpose; see imu::Mahony.
 const DEFAULT_MAHONY_KP: f64 = 0.05;
 const MAX_MAHONY_KP: f64 = 10.0;
 const DEFAULT_JPEG_CODEC: &str = "auto";
@@ -71,8 +63,8 @@ pub struct Config {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StabilizeConfig {
     pub imu_topic: String,
-    /// Stamp IMU samples with `header.stamp` (the sensor's own time, which must be in the node
-    /// clock's time base) rather than with the node clock at arrival.
+    /// Stamp IMU samples with `header.stamp`, which must be in the node clock's time base, rather
+    /// than with the node clock at arrival.
     pub imu_use_header_stamp: bool,
     pub eis: EisConfig,
     /// Added to a frame's capture stamp to find its instant on the IMU's timeline: the configured
@@ -90,115 +82,120 @@ pub struct StabilizeConfig {
 
 /// The node's parameters: load-time only, but for `exposure_override_us`.
 ///
-/// The load-time ones are declared `read_only()`: the pipeline is built once from them, so
-/// `ros2 param set` could not take effect anyway, and a rejected set says so where a silently
-/// ignored one would not. Values still come from the params file and the launch file's overrides,
-/// which are applied at declaration time.
+/// The load-time ones are `read_only()`: the pipeline is built once from them, so a `ros2 param
+/// set` must be rejected rather than silently ignored.
 ///
-/// `exposure_override_us` is the one a caller may set while the camera streams (`mod.rs` writes
-/// it through `v4l2src`'s `extra-controls`). It is a parameter of its own rather than a writable
-/// `auto_exposure` / `exposure_time` pair because those two are the camera's resting state: an
-/// override is one write that takes effect at once and is given back by writing 0, where a caller
-/// of the pair would have to read both, remember them and write them back — restoring whatever
-/// another writer had left there — and know the UVC menu's polarity and the 100 µs unit.
-///
-/// The handles are kept for the node's lifetime because a parameter is undeclared when its handle
-/// drops.
+/// The override is a parameter of its own rather than a writable `auto_exposure` /
+/// `exposure_time` pair so that a caller gives it back by writing 0, without having to remember
+/// and restore the camera's resting state.
 pub struct Parameters {
     /// 0 = none; above 0 = manual exposure for that many µs (see `pipeline::exposure_override`).
     pub exposure_override_us: MandatoryParameter<i64>,
-    _text: Vec<ReadOnlyParameter<Arc<str>>>,
-    _integer: Vec<ReadOnlyParameter<i64>>,
-    _real: Vec<ReadOnlyParameter<f64>>,
-    _real_array: Vec<ReadOnlyParameter<Arc<[f64]>>>,
-    _flag: Vec<ReadOnlyParameter<bool>>,
+    /// Kept because a parameter is undeclared when its handle drops.
+    _handles: Vec<Box<dyn Any>>,
+}
+
+/// Declares one read-only parameter at a time: keeps its handle, hands back its value.
+struct Declarer<'a> {
+    node: &'a Node,
+    handles: Vec<Box<dyn Any>>,
+}
+
+impl Declarer<'_> {
+    fn value<T: ParameterVariant>(
+        &mut self,
+        name: &str,
+        default: T,
+        description: &str,
+    ) -> Result<T, DeclarationError> {
+        let parameter = self
+            .node
+            .declare_parameter(name)
+            .default(default)
+            .description(description)
+            .read_only()?;
+        let value = parameter.get();
+        self.handles.push(Box::new(parameter));
+        Ok(value)
+    }
+
+    fn text(
+        &mut self,
+        name: &str,
+        default: &str,
+        description: &str,
+    ) -> Result<String, DeclarationError> {
+        let value = self.value(name, Arc::<str>::from(default), description)?;
+        Ok(value.to_string())
+    }
 }
 
 impl Parameters {
     pub fn declare(node: &Node) -> Result<(Self, Config), DeclarationError> {
-        let text = |name: &str, default: &str, description: &str| {
-            node.declare_parameter(name)
-                // Turbofished: nothing downstream pins the element type
-                .default(Arc::<str>::from(default))
-                .description(description)
-                .read_only()
+        let mut declare = Declarer {
+            node,
+            handles: Vec::new(),
         };
-        let integer = |name: &str, default: i64, description: &str| {
-            node.declare_parameter(name)
-                .default(default)
-                .description(description)
-                .read_only()
-        };
-        let real = |name: &str, default: f64, description: &str| {
-            node.declare_parameter(name)
-                .default(default)
-                .description(description)
-                .read_only()
-        };
-        let real_array = |name: &str, default: &[f64], description: &str| {
-            node.declare_parameter(name)
-                .default(Arc::<[f64]>::from(default))
-                .description(description)
-                .read_only()
-        };
-        let flag = |name: &str, default: bool, description: &str| {
-            node.declare_parameter(name)
-                .default(default)
-                .description(description)
-                .read_only()
-        };
-        let device = text(
+        let device = declare.text(
             "device",
             DEFAULT_DEVICE,
             "V4L2 capture node (a udev symlink)",
         )?;
-        let width = integer("width", DEFAULT_WIDTH.into(), "capture width, in pixels")?;
-        let height = integer("height", DEFAULT_HEIGHT.into(), "capture height, in pixels")?;
-        let framerate = integer(
+        let width = declare.value(
+            "width",
+            i64::from(DEFAULT_WIDTH),
+            "capture width, in pixels",
+        )?;
+        let height = declare.value(
+            "height",
+            i64::from(DEFAULT_HEIGHT),
+            "capture height, in pixels",
+        )?;
+        let framerate = declare.value(
             "framerate",
-            DEFAULT_FRAMERATE.into(),
+            i64::from(DEFAULT_FRAMERATE),
             "capture rate; must be one the sensor advertises",
         )?;
-        let rtp_host = text("rtp_host", DEFAULT_RTP_HOST, "RTP/JPEG destination host")?;
-        let rtp_port = integer(
+        let rtp_host = declare.text("rtp_host", DEFAULT_RTP_HOST, "RTP/JPEG destination host")?;
+        let rtp_port = declare.value(
             "rtp_port",
-            DEFAULT_RTP_PORT.into(),
+            i64::from(DEFAULT_RTP_PORT),
             "RTP/JPEG destination port; the WebRTC worker's VIDEO_RTP_IN_PORT",
         )?;
-        let rtp_extra_clients = text(
+        let rtp_extra_clients = declare.text(
             "rtp_extra_clients",
             "",
             "further receivers of the same RTP/JPEG stream, as host:port[,host:port...]; empty = \
              none",
         )?;
-        let ros_framerate = integer(
+        let ros_framerate = declare.value(
             "ros_framerate",
-            DEFAULT_ROS_FRAMERATE.into(),
+            i64::from(DEFAULT_ROS_FRAMERATE),
             "image_raw/compressed rate; 0 or >= framerate publishes every frame",
         )?;
-        let frame_id = text(
+        let frame_id = declare.text(
             "frame_id",
             DEFAULT_FRAME_ID,
             "header.frame_id of the images",
         )?;
-        let source_override = text(
+        let source_override = declare.text(
             "source_override",
             "",
             "replaces the v4l2src head of the pipeline when set; must produce image/jpeg",
         )?;
-        let camera_info_file = text(
+        let camera_info_file = declare.text(
             "camera_info_file",
             "",
             "camera_calibration YAML (ost.yaml) published on camera_info; empty = none",
         )?;
-        let auto_exposure = integer(
+        let auto_exposure = declare.value(
             "auto_exposure",
-            0,
+            0_i64,
             "0 = auto, 1 = manual (UVC menu numbering)",
         )?;
-        let exposure_time = integer(
+        let exposure_time = declare.value(
             "exposure_time",
-            DEFAULT_EXPOSURE_TIME_100US.into(),
+            i64::from(DEFAULT_EXPOSURE_TIME_100US),
             "exposure in 100 us units; only applied when auto_exposure is 1",
         )?;
         let exposure_override_us = node
@@ -211,101 +208,104 @@ impl Parameters {
             )
             .validate(validate_exposure_override)
             .mandatory()?;
-        let white_balance_automatic =
-            integer("white_balance_automatic", 0, "1 = automatic, 0 = manual")?;
-        let white_balance_temperature = integer(
+        let white_balance_automatic = declare.value(
+            "white_balance_automatic",
+            0_i64,
+            "1 = automatic, 0 = manual",
+        )?;
+        let white_balance_temperature = declare.value(
             "white_balance_temperature",
-            DEFAULT_WHITE_BALANCE_KELVIN.into(),
+            i64::from(DEFAULT_WHITE_BALANCE_KELVIN),
             "Kelvin; only applied when white_balance_automatic is 0",
         )?;
-        let gain = integer("gain", SensorControls::default().gain, "sensor gain")?;
-        let brightness = integer(
+        let gain = declare.value("gain", SensorControls::default().gain, "sensor gain")?;
+        let brightness = declare.value(
             "brightness",
             SensorControls::default().brightness,
             "sensor brightness",
         )?;
-        let power_line_frequency = integer(
+        let power_line_frequency = declare.value(
             "power_line_frequency",
-            1,
+            1_i64,
             "flicker correction: 0 off, 1 = 50 Hz, 2 = 60 Hz",
         )?;
 
-        let stabilize = flag(
+        let stabilize = declare.value(
             "stabilize",
             false,
-            "warp each frame by the IMU orientation (decodes and re-encodes on the CPU)",
+            "warp the WebRTC view by the IMU orientation (decodes and re-encodes every frame)",
         )?;
-        let imu_topic = text("imu_topic", DEFAULT_IMU_TOPIC, "sensor_msgs/Imu source")?;
-        let imu_use_header_stamp = flag(
+        let imu_topic = declare.text("imu_topic", DEFAULT_IMU_TOPIC, "sensor_msgs/Imu source")?;
+        let imu_use_header_stamp = declare.value(
             "imu_use_header_stamp",
             true,
             "stamp IMU samples with header.stamp (true) or with the node clock on arrival",
         )?;
-        let fx = real(
+        let fx = declare.value(
             "fx",
             0.0,
             "focal length x, px; 0 = width / 2 (about 90 deg HFOV)",
         )?;
-        let fy = real("fy", 0.0, "focal length y, px; 0 = same as fx")?;
-        let cx = real("cx", 0.0, "principal point x, px; 0 = image centre")?;
-        let cy = real("cy", 0.0, "principal point y, px; 0 = image centre")?;
-        let imu_to_camera_rpy_deg = real_array(
+        let fy = declare.value("fy", 0.0, "focal length y, px; 0 = same as fx")?;
+        let cx = declare.value("cx", 0.0, "principal point x, px; 0 = image centre")?;
+        let cy = declare.value("cy", 0.0, "principal point y, px; 0 = image centre")?;
+        let imu_to_camera_rpy_deg = declare.value(
             "imu_to_camera_rpy_deg",
-            &DEFAULT_IMU_TO_CAMERA_RPY_DEG,
+            Arc::<[f64]>::from(DEFAULT_IMU_TO_CAMERA_RPY_DEG),
             "TF rotation parent = IMU frame, child = camera optical frame, as roll pitch yaw in \
              degrees",
         )?;
-        let imu_time_offset_ms = real(
+        let imu_time_offset_ms = declare.value(
             "imu_time_offset_ms",
             0.0,
             "added to each frame's capture stamp to find it on the IMU timeline",
         )?;
-        let smoothing_time_constant_s = real(
+        let smoothing_time_constant_s = declare.value(
             "smoothing_time_constant_s",
             DEFAULT_SMOOTHING_TAU_S,
             "time constant of each low-pass stage the virtual camera follows the real one with",
         )?;
-        let smoothing_order = integer(
+        let smoothing_order = declare.value(
             "smoothing_order",
             DEFAULT_SMOOTHING_ORDER,
             "low-pass stages the virtual camera follows the real one through: 1 or 2",
         )?;
-        let turn_rate_time_constant_s = real(
+        let turn_rate_time_constant_s = declare.value(
             "turn_rate_time_constant_s",
             DEFAULT_TURN_RATE_TAU_S,
             "time constant of each of the two low-pass stages the heading rate is read through",
         )?;
-        let turn_damping_deadband_rad_s = real(
+        let turn_damping_deadband_rad_s = declare.value(
             "turn_damping_deadband_rad_s",
             DEFAULT_TURN_DEADBAND_RAD_S,
             "turn rate below which the smoothing is not shortened",
         )?;
-        let turn_damping_reference_rad_s = real(
+        let turn_damping_reference_rad_s = declare.value(
             "turn_damping_reference_rad_s",
             DEFAULT_TURN_REFERENCE_RAD_S,
             "turn rate above the deadband at which the smoothing time constant is halved; 0 = off",
         )?;
-        let zoom = real(
+        let zoom = declare.value(
             "zoom",
             DEFAULT_ZOOM,
             "output magnification hiding the borders the warp uncovers; 1.0 to 2.0",
         )?;
-        let max_imu_wait_ms = real(
+        let max_imu_wait_ms = declare.value(
             "max_imu_wait_ms",
             DEFAULT_MAX_IMU_WAIT_MS,
             "how long a frame waits for an IMU sample newer than itself; 0 to 50",
         )?;
-        let imu_accel_scale = real(
+        let imu_accel_scale = declare.value(
             "imu_accel_scale",
             DEFAULT_ACCEL_SCALE,
             "multiplies linear_acceleration into m/s^2 (Livox reports g)",
         )?;
-        let mahony_kp = real(
+        let mahony_kp = declare.value(
             "mahony_kp",
             DEFAULT_MAHONY_KP,
             "accelerometer correction gain of the orientation filter; 0 = gyro only",
         )?;
-        let jpeg_codec = text(
+        let jpeg_codec = declare.text(
             "jpeg_codec",
             DEFAULT_JPEG_CODEC,
             "stabilized path's JPEG decoder/encoder: auto (NVIDIA when its elements exist), \
@@ -314,30 +314,26 @@ impl Parameters {
 
         let mut warn = |message: String| log_warn!(node.logger(), "[Parameters] {message}");
 
-        let framerate_value = positive("framerate", framerate.get(), DEFAULT_FRAMERATE, &mut warn);
-        let width_value = positive("width", width.get(), DEFAULT_WIDTH, &mut warn);
-        let height_value = positive("height", height.get(), DEFAULT_HEIGHT, &mut warn);
-        let ros_framerate_value = ros_rate(ros_framerate.get(), framerate_value);
-        let exposure_value = exposure(auto_exposure.get(), exposure_time.get(), &mut warn);
-        let rtp_port_value = port(rtp_port.get(), &mut warn);
+        let framerate = positive("framerate", framerate, DEFAULT_FRAMERATE, &mut warn);
+        let width = positive("width", width, DEFAULT_WIDTH, &mut warn);
+        let height = positive("height", height, DEFAULT_HEIGHT, &mut warn);
+        let ros_framerate = ros_rate(ros_framerate, framerate);
+        let exposure = exposure(auto_exposure, exposure_time, &mut warn);
+        let rtp_worker = RtpClient {
+            host: rtp_host,
+            port: port(rtp_port, &mut warn),
+        };
 
-        let stabilize_config = stabilize.get().then(|| {
-            if ros_framerate_value >= framerate_value {
+        let stabilize = stabilize.then(|| {
+            if ros_framerate >= framerate {
                 warn(format!(
                     "stabilize is on with no lower ros_framerate: every frame is decoded, warped \
-                     and re-encoded at {framerate_value} fps"
+                     and re-encoded at {framerate} fps"
                 ));
             }
-            let intrinsics = intrinsics(
-                [fx.get(), fy.get(), cx.get(), cy.get()],
-                width_value,
-                height_value,
-                &mut warn,
-            );
-            let zoom = bounded("zoom", zoom.get(), 1.0, MAX_ZOOM, DEFAULT_ZOOM, &mut warn);
             let offset_ms = bounded(
                 "imu_time_offset_ms",
-                imu_time_offset_ms.get(),
+                imu_time_offset_ms,
                 -MAX_IMU_TIME_OFFSET_MS,
                 MAX_IMU_TIME_OFFSET_MS,
                 0.0,
@@ -345,49 +341,49 @@ impl Parameters {
             );
             let wait_ms = bounded(
                 "max_imu_wait_ms",
-                max_imu_wait_ms.get(),
+                max_imu_wait_ms,
                 0.0,
                 MAX_IMU_WAIT_MS,
                 DEFAULT_MAX_IMU_WAIT_MS,
                 &mut warn,
             );
             StabilizeConfig {
-                imu_topic: imu_topic.get().to_string(),
-                imu_use_header_stamp: imu_use_header_stamp.get(),
+                imu_topic,
+                imu_use_header_stamp,
                 eis: EisConfig {
-                    intrinsics,
-                    width: width_value,
-                    height: height_value,
-                    zoom,
+                    intrinsics: intrinsics([fx, fy, cx, cy], width, height, &mut warn),
+                    width,
+                    height,
+                    zoom: bounded("zoom", zoom, 1.0, MAX_ZOOM, DEFAULT_ZOOM, &mut warn),
                     smoothing_tau_s: positive_real(
                         "smoothing_time_constant_s",
-                        smoothing_time_constant_s.get(),
+                        smoothing_time_constant_s,
                         DEFAULT_SMOOTHING_TAU_S,
                         &mut warn,
                     ),
-                    smoothing_order: smoothing_order_from(smoothing_order.get(), &mut warn),
+                    smoothing_order: smoothing_order_from(smoothing_order, &mut warn),
                     turn_damping: turn_damping(
                         [
-                            turn_rate_time_constant_s.get(),
-                            turn_damping_deadband_rad_s.get(),
-                            turn_damping_reference_rad_s.get(),
+                            turn_rate_time_constant_s,
+                            turn_damping_deadband_rad_s,
+                            turn_damping_reference_rad_s,
                         ],
                         &mut warn,
                     ),
-                    cam_from_imu: cam_from_imu(&imu_to_camera_rpy_deg.get(), &mut warn),
+                    cam_from_imu: cam_from_imu(&imu_to_camera_rpy_deg, &mut warn),
                 },
-                frame_time_offset_ns: frame_time_offset_ns(offset_ms, exposure_value),
+                frame_time_offset_ns: frame_time_offset_ns(offset_ms, exposure),
                 max_imu_wait: Duration::from_secs_f64(wait_ms / 1000.0),
                 accel_scale: positive_real(
                     "imu_accel_scale",
-                    imu_accel_scale.get(),
+                    imu_accel_scale,
                     DEFAULT_ACCEL_SCALE,
                     &mut warn,
                 ),
                 mahony: MahonyGains {
                     kp: bounded(
                         "mahony_kp",
-                        mahony_kp.get(),
+                        mahony_kp,
                         0.0,
                         MAX_MAHONY_KP,
                         DEFAULT_MAHONY_KP,
@@ -395,96 +391,45 @@ impl Parameters {
                     ),
                     ki: 0.0,
                 },
-                jpeg_codec: jpeg_codec_choice(&jpeg_codec.get(), &mut warn),
+                jpeg_codec: jpeg_codec_choice(&jpeg_codec, &mut warn),
             }
         });
 
         let config = Config {
             pipeline: PipelineConfig {
-                device: device.get().to_string(),
-                width: width_value,
-                height: height_value,
-                framerate: framerate_value,
-                rtp_extra_clients: extra_clients(
-                    &rtp_extra_clients.get(),
-                    &RtpClient {
-                        host: rtp_host.get().to_string(),
-                        port: rtp_port_value,
-                    },
-                    &mut warn,
-                ),
-                rtp_host: rtp_host.get().to_string(),
-                rtp_port: rtp_port_value,
-                ros_framerate: ros_framerate_value,
-                source_override: source_override.get().to_string(),
+                device,
+                width,
+                height,
+                framerate,
+                rtp_extra_clients: extra_clients(&rtp_extra_clients, &rtp_worker, &mut warn),
+                rtp_worker,
+                ros_framerate,
+                source_override,
                 sensor_controls: SensorControls {
-                    exposure: exposure_value,
+                    exposure,
                     white_balance: white_balance(
-                        white_balance_automatic.get(),
-                        white_balance_temperature.get(),
+                        white_balance_automatic,
+                        white_balance_temperature,
                         &mut warn,
                     ),
-                    gain: gain.get(),
-                    brightness: brightness.get(),
+                    gain,
+                    brightness,
                     power_line_frequency: power_line_frequency_from(
-                        power_line_frequency.get(),
+                        power_line_frequency,
                         &mut warn,
                     ),
                 },
             },
-            frame_id: frame_id.get().to_string(),
-            camera_info_file: camera_info_file.get().to_string(),
-            stabilize: stabilize_config,
+            frame_id,
+            camera_info_file,
+            stabilize,
         };
 
-        Ok((
-            Self {
-                exposure_override_us,
-                _text: vec![
-                    device,
-                    rtp_host,
-                    rtp_extra_clients,
-                    frame_id,
-                    source_override,
-                    camera_info_file,
-                    imu_topic,
-                    jpeg_codec,
-                ],
-                _integer: vec![
-                    width,
-                    height,
-                    framerate,
-                    rtp_port,
-                    ros_framerate,
-                    auto_exposure,
-                    exposure_time,
-                    white_balance_automatic,
-                    white_balance_temperature,
-                    gain,
-                    brightness,
-                    power_line_frequency,
-                    smoothing_order,
-                ],
-                _real: vec![
-                    fx,
-                    fy,
-                    cx,
-                    cy,
-                    imu_time_offset_ms,
-                    smoothing_time_constant_s,
-                    turn_rate_time_constant_s,
-                    turn_damping_deadband_rad_s,
-                    turn_damping_reference_rad_s,
-                    zoom,
-                    max_imu_wait_ms,
-                    imu_accel_scale,
-                    mahony_kp,
-                ],
-                _real_array: vec![imu_to_camera_rpy_deg],
-                _flag: vec![stabilize, imu_use_header_stamp],
-            },
-            config,
-        ))
+        let parameters = Self {
+            exposure_override_us,
+            _handles: declare.handles,
+        };
+        Ok((parameters, config))
     }
 }
 
@@ -537,7 +482,6 @@ fn cam_from_imu(rpy_deg: &[f64], warn: &mut impl FnMut(String)) -> Mat3 {
     Mat3::from_rpy_deg(roll, pitch, yaw).transpose()
 }
 
-/// 1 or 2 stages; anything else falls back to the default with a warning.
 /// `[rate τ, deadband, reference]`; a reference of 0 is no damping.
 fn turn_damping(
     [rate_tau_s, deadband_rad_s, reference_rad_s]: [f64; 3],
@@ -570,6 +514,7 @@ fn turn_damping(
     })
 }
 
+/// 1 or 2 stages; anything else falls back to the default with a warning.
 fn smoothing_order_from(value: i64, warn: &mut impl FnMut(String)) -> SmoothingOrder {
     match value {
         1 => SmoothingOrder::First,
@@ -638,9 +583,8 @@ fn positive(name: &str, value: i64, default: u32, warn: &mut impl FnMut(String))
     }
 }
 
-/// Refuses a negative `exposure_override_us`, so the caller's set fails with the reason instead
-/// of being read as "no override". Anything above 0 is accepted and clamped where it is applied:
-/// a detector that asks for 50 µs wants the shortest exposure there is, not an error.
+/// Refuses a negative `exposure_override_us`, so the caller's set fails with the reason. Anything
+/// above 0 is accepted and clamped where it is applied.
 fn validate_exposure_override(requested_us: &i64) -> Result<(), String> {
     if *requested_us < 0 {
         Err(format!(
@@ -716,8 +660,7 @@ fn power_line_frequency_from(value: i64, warn: &mut impl FnMut(String)) -> Power
 }
 
 /// `jpeg_codec`, case and surrounding whitespace ignored. Anything else falls back to auto with a
-/// warning: auto can only ever pick a chain that exists, so it is the one fallback that cannot
-/// stop the camera.
+/// warning: auto can only pick a chain that exists, so it cannot stop the camera.
 fn jpeg_codec_choice(value: &str, warn: &mut impl FnMut(String)) -> JpegCodecChoice {
     match value.trim().to_ascii_lowercase().as_str() {
         "auto" => JpegCodecChoice::Auto,
@@ -745,15 +688,12 @@ fn port(value: i64, warn: &mut impl FnMut(String)) -> u16 {
 }
 
 /// `rtp_extra_clients`: `host:port` entries separated by commas, the format of `multiudpsink`'s
-/// own `clients`.
+/// own `clients`. A string rather than a string array because rcl's YAML parser refuses an empty
+/// sequence.
 ///
-/// A string rather than a string array because an empty array cannot be written in a params file
-/// (rcl's YAML parser cannot type an empty sequence and refuses the file) and is awkward to pass
-/// from a launch file; the empty string is the natural "none". Each entry is checked on its own,
-/// and a bad one is dropped with a warning, the rest kept: one mistyped receiver should not cost
-/// the others their stream, nor the WebRTC worker its. Dropped too, with a warning, is the
-/// worker's own destination and any repeat, which would send the receiver every packet twice.
-/// IPv6 literals are not accepted: `multiudpsink` (1.20) splits each entry at its first `:`.
+/// A bad entry is dropped with a warning and the rest kept. So is a repeat, or the worker's own
+/// destination, which would get every packet twice. No IPv6 literals: `multiudpsink` (1.20)
+/// splits each entry at its first `:`.
 fn extra_clients(
     value: &str,
     primary: &RtpClient,

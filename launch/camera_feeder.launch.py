@@ -1,10 +1,7 @@
-# Launch syncai_camera_feeder: one node per camera of the robot model, under <robot_id>/<camera>,
-# each the sole opener of its camera, fanning its MJPEG stream out to the WebRTC worker (RTP/JPEG
-# on 127.0.0.1) and to ROS (image_raw/compressed).
+# Launch syncai_camera_feeder: one node per camera of the robot model, under <robot_id>/<camera>.
 #
-# robot_id is read from the system config INI at launch time (same convention as
-# robot_state.launch.py) and is used as the namespace prefix and to prefix frame_id, since TF frame
-# names are not namespaced by ROS.
+# robot_id and robot_model are read from the system config INI at launch time. TF frame names are
+# not namespaced by ROS, so frame_id is prefixed with robot_id here.
 
 import configparser
 import os
@@ -33,37 +30,15 @@ MODEL_CAMERAS = {"g23": ["front", "rear"], "m20": ["front", "rear"]}
 logger = launch_logging.get_logger("camera_feeder.launch")
 
 
-def read_robot_id(config_path: str) -> str:
-    config = configparser.ConfigParser()
-    if not config.read(config_path):
-        logger.warning(
-            f"System config '{config_path}' not found; "
-            f"falling back to robot_id '{FALLBACK_ROBOT_ID}'"
-        )
-        return FALLBACK_ROBOT_ID
-
-    robot_id = config.get("system", "robot_id", fallback="").strip()
-    if not robot_id:
-        logger.warning(
-            f"No [system] robot_id in '{config_path}'; "
-            f"falling back to '{FALLBACK_ROBOT_ID}'"
-        )
-        return FALLBACK_ROBOT_ID
-
-    return robot_id
-
-
-def read_robot_model(config_path: str) -> str:
+def read_system(config_path: str, key: str, fallback: str) -> str:
+    """[system] `key` of the INI; `fallback`, with a warning, when the file or the key is missing."""
     config = configparser.ConfigParser()
     config.read(config_path)
-    model = config.get("system", "robot_model", fallback="").strip().lower()
-    if not model:
-        logger.warning(
-            f"No [system] robot_model in '{config_path}'; "
-            f"falling back to '{FALLBACK_ROBOT_MODEL}'"
-        )
-        return FALLBACK_ROBOT_MODEL
-    return model
+    value = config.get("system", key, fallback="").strip()
+    if not value:
+        logger.warning(f"No [system] {key} in '{config_path}'; falling back to '{fallback}'")
+        return fallback
+    return value
 
 
 def camera_node(namespace, params, overrides, remappings):
@@ -88,8 +63,8 @@ def launch_setup(context, *args, **kwargs):
     # LaunchConfiguration values only resolve inside an OpaqueFunction, and we need the resolved
     # robot_id here to namespace the node and its frame.
     config_path = LaunchConfiguration("system_config").perform(context)
-    robot_id = read_robot_id(config_path)
-    robot_model = read_robot_model(config_path)
+    robot_id = read_system(config_path, "robot_id", FALLBACK_ROBOT_ID)
+    robot_model = read_system(config_path, "robot_model", FALLBACK_ROBOT_MODEL).lower()
     params_file = LaunchConfiguration("params_file")
 
     cameras = MODEL_CAMERAS.get(robot_model)
@@ -133,7 +108,7 @@ def generate_launch_description():
     declare_system_config = DeclareLaunchArgument(
         "system_config",
         default_value=DEFAULT_SYSTEM_INI,
-        description="Path to the system INI file providing [system] robot_id",
+        description="Path to the system INI file providing [system] robot_id and robot_model",
     )
 
     declare_params_file = DeclareLaunchArgument(

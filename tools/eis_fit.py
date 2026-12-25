@@ -28,7 +28,9 @@ residual  The gait-band image shake of a recording, from its frames alone (and, 
 The orientation filter and the low-pass below mirror src/camera_feeder_node/imu.rs (Mahony,
 ImuBuffer) and eis.rs (Stabilizer) line for line; keep them in step when either changes. Every
 value comes from the feeder's params file (default: the one in this package), interpreted the way
-parameters.rs does, so a fit runs on the values the node would.
+parameters.rs does, so a fit runs on the values the node would. That includes ros_framerate: at
+the factory 10 Hz the gait band reaches past Nyquist, and offset rejects every frame pair of a bag
+recorded at another rate, so pass --params with a copy whose ros_framerate is the recording's.
 """
 
 from __future__ import annotations
@@ -142,7 +144,7 @@ def load_config(path: Path) -> Config:
     cx = float(params.get("cx", 0.0)) or width / 2.0
     cy = float(params.get("cy", 0.0)) or height / 2.0
     framerate = int(params.get("framerate", 60))
-    ros_framerate = int(params.get("ros_framerate", 30))
+    ros_framerate = int(params.get("ros_framerate", 10))
     if ros_framerate <= 0 or ros_framerate > framerate:
         ros_framerate = framerate
     offset_ms = float(params.get("imu_time_offset_ms", 0.0))
@@ -536,13 +538,17 @@ def peak_frequency(rate: np.ndarray, fs: float, band: tuple[float, float]) -> fl
 # --- Bag access --------------------------------------------------------------------------------
 
 
+def bag_info(path: Path) -> dict:
+    return yaml.safe_load((path / "metadata.yaml").read_text())["rosbag2_bagfile_information"]
+
+
 def read_bag(path: Path, topics: list[str]) -> Iterator[tuple[str, object, int]]:
     """(topic, message, receive time ns) for the given topics, in bag order."""
     import rosbag2_py
     from rclpy.serialization import deserialize_message
     from rosidl_runtime_py.utilities import get_message
 
-    info = yaml.safe_load((path / "metadata.yaml").read_text())["rosbag2_bagfile_information"]
+    info = bag_info(path)
     # A FILE-compressed bag (dp1f_with_image is zstd) needs the compression reader, which
     # decompresses each file next to the bag as it goes.
     reader = (
@@ -565,10 +571,9 @@ def read_bag(path: Path, topics: list[str]) -> Iterator[tuple[str, object, int]]
 
 
 def bag_topics(path: Path) -> dict[str, str]:
-    info = yaml.safe_load((path / "metadata.yaml").read_text())["rosbag2_bagfile_information"]
     return {
         entry["topic_metadata"]["name"]: entry["topic_metadata"]["type"]
-        for entry in info["topics_with_message_count"]
+        for entry in bag_info(path)["topics_with_message_count"]
     }
 
 

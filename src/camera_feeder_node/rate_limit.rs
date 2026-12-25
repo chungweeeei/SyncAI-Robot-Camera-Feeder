@@ -1,14 +1,10 @@
 //! The rate limit down to `ros_framerate`, as pure arithmetic over PTS: which of the camera's
 //! frames to keep, without touching the timestamp of any of them.
 //!
-//! This used to be `videorate drop-only=true`, which keeps the right frames but restamps every
-//! one it keeps onto its own output grid. The grid starts at running time 0, and a kept frame
-//! goes out with its slot's time: its capture time minus however far past the slot it landed. On
-//! robot01 (60 → 30 fps) a frame captured at 0.410456 s went out as 0.400000 s. Every message
-//! stamp was therefore early by an amount fixed for the run and anywhere from 0 to one capture
-//! period (16.7 ms) from one start to the next, and the warp looked up the IMU at that instant.
-//! Nothing errored; the one tell was the stamps themselves, which sat on a perfect 33.333 ms grid
-//! (period jitter 0.02 ms against the camera's own ~0.3 ms).
+//! Not `videorate drop-only=true`: it restamps every frame it keeps onto its own output grid, so
+//! each message stamp is early by up to one capture period (16.7 ms), by an amount that is fixed
+//! for a run and different on every start. Nothing errors; the one tell is stamps on a perfect
+//! grid (period jitter 0.02 ms against the camera's own ~0.3 ms).
 //!
 //! The node hangs this on a pad probe (`mod.rs`) that drops what [`RateLimiter::keep`] rejects, so
 //! every buffer that passes is the camera's own, PTS and all.

@@ -5,8 +5,8 @@
 // install/ log/), and the repo is bind-mounted at /workspace/src/syncai_camera_feeder, the same
 // path it will have in SyncAI-Robot-Workspace.
 //
-// No interface.repos: the node publishes sensor_msgs/CompressedImage only, which the ros2_rust
-// underlay already builds, so there is no syncai_common to import.
+// No interface.repos: the node uses standard messages only, which the ros2_rust underlay already
+// builds, so there is no syncai_common to import.
 //
 // There is no camera on a development machine. On the robot (or any Linux host with the camera),
 // add "--device=/dev/syncai/camera0" to runArgs; Docker refuses to start the container if the

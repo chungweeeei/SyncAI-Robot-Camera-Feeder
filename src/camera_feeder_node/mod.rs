@@ -28,8 +28,8 @@ use ros_env::std_msgs::msg::Header;
 use bus::BusWatch;
 use eis::Stabilizer;
 use imu::{ImuBuffer, ImuSample, SharedImu};
-use parameters::{Parameters, StabilizeConfig};
-use pipeline::{JpegCodec, JpegCodecChoice, PipelineConfig, SensorControls};
+use parameters::{Config, Parameters, StabilizeConfig};
+use pipeline::{JpegCodec, JpegCodecChoice, PipelineConfig, SensorControls, StabilizedPipelines};
 use rate_limit::RateLimiter;
 use stamp::FrameTiming;
 use warp_bridge::{SharedStamps, WarpTiming};
@@ -38,33 +38,25 @@ use warp_bridge::{SharedStamps, WarpTiming};
 const IMU_HISTORY: usize = 400;
 /// How often a missing camera device is looked for again.
 const DEVICE_POLL_PERIOD: Duration = Duration::from_secs(5);
+/// How often a warning that would otherwise repeat for every frame is logged.
+const LOG_THROTTLE: Duration = Duration::from_secs(5);
 
-/// The sole opener of the camera: one capture pipeline whose MJPEG stream is teed to the WebRTC
-/// worker as RTP/JPEG and to ROS as `sensor_msgs/CompressedImage` on the relative topic
-/// `image_raw/compressed` (so `<robot_id>/<camera>/image_raw/compressed` under the launch).
-///
-/// With a `camera_info_file`, the calibration is published once on `camera_info`, latched
-/// (reliable + transient local), rather than beside every image: it never changes while the node
-/// runs. It describes `image_raw/compressed` in both modes.
+/// The sole opener of one camera: a capture pipeline whose MJPEG stream is teed to the WebRTC
+/// worker as RTP/JPEG and to ROS on `image_raw/compressed`.
 ///
 /// With `stabilize` on, the capture pipeline also tees into a raw appsink, each decoded frame is
 /// warped by the IMU orientation at its capture time (`warp_bridge.rs`), and a second, output
-/// pipeline encodes the warped frames for the RTP branch and for `image_stabilized/compressed`.
-/// `image_raw/compressed` stays the camera's own JPEG, teed off before the decoder: see
-/// `pipeline::build_stabilized_pipelines` for why the warped image is no use to a consumer that
-/// projects into it. Decoding and encoding run on the Jetson's hardware JPEG blocks when the L4T
-/// plugins are there (`jpeg_codec`), on the CPU otherwise; the warp is on the CPU either way.
+/// pipeline encodes the warped frames for the RTP branch and for `image_stabilized/compressed`
+/// (see `pipeline::build_stabilized_pipelines`).
 ///
 /// # Threading
 ///
 /// No rclrs worker or timer. Two callbacks run on the executor thread `main.rs` spins: the IMU
-/// subscription, present only with `stabilize` on, which does nothing but push the sample into
-/// the buffer shared with the warp, and a set of `exposure_override_us`, which writes the sensor
-/// controls through `v4l2src` (`follow_exposure_override`). Frames are published straight from an
+/// subscription, which only pushes the sample into the buffer shared with the warp, and a set of
+/// `exposure_override_us` (`follow_exposure_override`). Frames are published straight from an
 /// appsink's GStreamer streaming thread (an rclrs `Publisher` is an `Arc` and `publish` takes
 /// `&self`); the warp runs on the capture pipeline's streaming thread, fanned out across rayon's
-/// workers. Each pipeline's bus is watched on a thread of its own. The executor otherwise only
-/// spins so the node exists in the graph and serves its parameters.
+/// workers. Each pipeline's bus is watched on a thread of its own.
 pub struct CameraFeederNode {
     // Drop::drop takes the pipelines to NULL first; the fields then drop in declaration order, so
     // the bus watchers are joined before the last pipeline references and the node go away.
@@ -91,99 +83,43 @@ impl CameraFeederNode {
             wait_for_device(&node, &config.pipeline.device);
         }
 
-        // SensorData QoS, the same as vizionsdk_ros2's publisher of this topic, so existing
-        // subscribers keep matching. A best-effort publisher cannot satisfy a RELIABLE
-        // subscriber: subscribe with SensorData QoS too.
-        let publisher: Publisher<CompressedImage> =
-            node.create_publisher("image_raw/compressed".keep_last(5).best_effort().volatile())?;
+        let publisher = image_publisher(&node, "image_raw/compressed")?;
         let camera_info = camera_info_publisher(&node, &config)?;
 
-        let (pipeline, output_pipeline, imu_subscription) = match &config.stabilize {
+        let (pipeline, stabilized) = match &config.stabilize {
             None => {
                 let description = pipeline::build_pipeline_string(&config.pipeline);
                 log_info!(node.logger(), "[CameraFeederNode] pipeline: {description}");
-                let pipeline = parse(&description)?;
-                limit_rate(&pipeline, &config.pipeline)?;
-                appsink(&pipeline, pipeline::ROS_SINK_NAME)?.set_callbacks(frame_publisher(
-                    publisher,
-                    node.get_clock(),
-                    node.logger().clone(),
-                    config.frame_id,
-                    StampSource::PipelineClock,
-                ));
-                (pipeline, None, None)
+                (parse(&description)?, None)
             }
             Some(stabilize) => {
                 let codec = jpeg_codec(stabilize.jpeg_codec, node.logger())?;
-                let descriptions = pipeline::build_stabilized_pipelines(&config.pipeline, codec);
+                let StabilizedPipelines { capture, output } =
+                    pipeline::build_stabilized_pipelines(&config.pipeline, codec);
                 log_info!(
                     node.logger(),
-                    "[CameraFeederNode] capture pipeline: {}",
-                    descriptions.capture
+                    "[CameraFeederNode] capture pipeline: {capture}"
                 );
                 log_info!(
                     node.logger(),
-                    "[CameraFeederNode] output pipeline: {}",
-                    descriptions.output
+                    "[CameraFeederNode] output pipeline: {output}"
                 );
-                let capture = parse(&descriptions.capture)?;
-                limit_rate(&capture, &config.pipeline)?;
-                let output = parse(&descriptions.output)?;
-                let appsrc = output
-                    .by_name(pipeline::WARPED_SRC_NAME)
-                    .and_then(|element| element.downcast::<gst_app::AppSrc>().ok())
-                    .ok_or("the output pipeline has no appsrc for the warped frames")?;
-
-                // The camera's own frames, as on the passthrough path.
-                appsink(&capture, pipeline::ROS_SINK_NAME)?.set_callbacks(frame_publisher(
-                    publisher,
-                    node.get_clock(),
-                    node.logger().clone(),
-                    config.frame_id.clone(),
-                    StampSource::PipelineClock,
-                ));
-                // The warped ones, under the same frame_id although no fixed K or TF describes
-                // them: they are for watching and recording the operator's view, not projecting.
-                let stabilized_publisher: Publisher<CompressedImage> = node.create_publisher(
-                    "image_stabilized/compressed"
-                        .keep_last(5)
-                        .best_effort()
-                        .volatile(),
-                )?;
-                let stamps: SharedStamps = Arc::default();
-                appsink(&output, pipeline::STABILIZED_SINK_NAME)?.set_callbacks(frame_publisher(
-                    stabilized_publisher,
-                    node.get_clock(),
-                    node.logger().clone(),
-                    config.frame_id,
-                    StampSource::Table(Arc::clone(&stamps)),
-                ));
-
-                let imu: SharedImu = Arc::new((
-                    Mutex::new(ImuBuffer::new(IMU_HISTORY, stabilize.mahony)),
-                    Condvar::new(),
-                ));
-                appsink(&capture, pipeline::RAW_SINK_NAME)?.set_callbacks(
-                    warp_bridge::raw_frame_warper(
-                        appsrc,
-                        Arc::clone(&imu),
-                        Stabilizer::new(stabilize.eis),
-                        WarpTiming {
-                            frame_time_offset_ns: stabilize.frame_time_offset_ns,
-                            max_imu_wait: stabilize.max_imu_wait,
-                            frame_duration: gst::ClockTime::from_nseconds(
-                                1_000_000_000 / u64::from(config.pipeline.ros_framerate.max(1)),
-                            ),
-                        },
-                        stamps,
-                        node.get_clock(),
-                        node.logger().clone(),
-                    ),
-                );
-                let subscription = imu_subscription(&node, stabilize, imu)?;
-                (capture, Some(output), Some(subscription))
+                let (capture, output) = (parse(&capture)?, parse(&output)?);
+                let imu = connect_warp(&node, &config, stabilize, &capture, &output)?;
+                (capture, Some((output, imu)))
             }
         };
+        let (output_pipeline, imu_subscription) = stabilized.unzip();
+
+        // The camera's own frames, in both modes.
+        limit_rate(&pipeline, &config.pipeline)?;
+        appsink(&pipeline, pipeline::ROS_SINK_NAME)?.set_callbacks(frame_publisher(
+            publisher,
+            node.get_clock(),
+            node.logger().clone(),
+            config.frame_id.clone(),
+            StampSource::PipelineClock,
+        ));
 
         // Before PLAYING, so an error during the state change is already being watched for.
         let mut bus_watches = Vec::new();
@@ -210,54 +146,7 @@ impl CameraFeederNode {
             node.logger(),
         );
 
-        // The worker's destination first, then any rtp_extra_clients.
-        let rtp_destinations = std::iter::once(format!(
-            "{}:{}",
-            config.pipeline.rtp_host, config.pipeline.rtp_port
-        ))
-        .chain(
-            config
-                .pipeline
-                .rtp_extra_clients
-                .iter()
-                .map(ToString::to_string),
-        )
-        .collect::<Vec<_>>()
-        .join(", ");
-        match &config.stabilize {
-            None => log_info!(
-                node.logger(),
-                "[CameraFeederNode] streaming {}x{}@{} to {} (RTP/JPEG) and image_raw/compressed @{}",
-                config.pipeline.width,
-                config.pipeline.height,
-                config.pipeline.framerate,
-                rtp_destinations,
-                config.pipeline.ros_framerate,
-            ),
-            Some(stabilize) => log_info!(
-                node.logger(),
-                "[CameraFeederNode] streaming {}x{}@{}, stabilized by {} (zoom {}, {} x tau {} s, \
-                 {}, mahony kp {}) at {} fps to {} (RTP/JPEG) and image_stabilized/compressed; \
-                 image_raw/compressed unstabilized",
-                config.pipeline.width,
-                config.pipeline.height,
-                config.pipeline.framerate,
-                stabilize.imu_topic,
-                stabilize.eis.zoom,
-                stabilize.eis.smoothing_order.stages(),
-                stabilize.eis.smoothing_tau_s,
-                stabilize.eis.turn_damping.map_or_else(
-                    || "no turn damping".to_string(),
-                    |d| format!(
-                        "turn damping above {} rad/s, halved at +{} rad/s",
-                        d.deadband_rad_s, d.reference_rad_s
-                    ),
-                ),
-                stabilize.mahony.kp,
-                config.pipeline.ros_framerate,
-                rtp_destinations,
-            ),
-        }
+        log_streaming(&config, node.logger());
 
         Ok(Self {
             _bus_watches: bus_watches,
@@ -283,9 +172,109 @@ impl Drop for CameraFeederNode {
     }
 }
 
+/// The two ends of the warp: the capture pipeline's raw appsink feeds the output pipeline's appsrc
+/// through it, and the output's appsink publishes `image_stabilized/compressed`. Returns the IMU
+/// subscription the warp takes its orientations from.
+fn connect_warp(
+    node: &Node,
+    config: &Config,
+    stabilize: &StabilizeConfig,
+    capture: &gst::Pipeline,
+    output: &gst::Pipeline,
+) -> Result<Subscription<Imu>, Box<dyn Error>> {
+    let appsrc = output
+        .by_name(pipeline::WARPED_SRC_NAME)
+        .and_then(|element| element.downcast::<gst_app::AppSrc>().ok())
+        .ok_or("the output pipeline has no appsrc for the warped frames")?;
+
+    // The camera's frame_id although no fixed K or TF describes the warped frames: they are for
+    // watching and recording the operator's view, not projecting.
+    let stamps: SharedStamps = Arc::default();
+    appsink(output, pipeline::STABILIZED_SINK_NAME)?.set_callbacks(frame_publisher(
+        image_publisher(node, "image_stabilized/compressed")?,
+        node.get_clock(),
+        node.logger().clone(),
+        config.frame_id.clone(),
+        StampSource::Table(Arc::clone(&stamps)),
+    ));
+
+    let imu: SharedImu = Arc::new((
+        Mutex::new(ImuBuffer::new(IMU_HISTORY, stabilize.mahony)),
+        Condvar::new(),
+    ));
+    appsink(capture, pipeline::RAW_SINK_NAME)?.set_callbacks(warp_bridge::raw_frame_warper(
+        appsrc,
+        Arc::clone(&imu),
+        Stabilizer::new(stabilize.eis),
+        WarpTiming {
+            frame_time_offset_ns: stabilize.frame_time_offset_ns,
+            max_imu_wait: stabilize.max_imu_wait,
+            frame_duration: gst::ClockTime::from_nseconds(
+                1_000_000_000 / u64::from(config.pipeline.ros_framerate.max(1)),
+            ),
+        },
+        stamps,
+        node.get_clock(),
+        node.logger().clone(),
+    ));
+    Ok(imu_subscription(node, stabilize, imu)?)
+}
+
+/// The one startup line that says what this node streams and where.
+fn log_streaming(config: &Config, logger: &Logger) {
+    let PipelineConfig {
+        width,
+        height,
+        framerate,
+        ros_framerate,
+        ..
+    } = &config.pipeline;
+    let rtp_destinations = config.pipeline.rtp_destinations();
+    let Some(StabilizeConfig {
+        imu_topic,
+        eis,
+        mahony,
+        ..
+    }) = &config.stabilize
+    else {
+        log_info!(
+            logger,
+            "[CameraFeederNode] streaming {width}x{height}@{framerate} to {rtp_destinations} \
+             (RTP/JPEG) and image_raw/compressed @{ros_framerate}"
+        );
+        return;
+    };
+    let turn_damping = eis.turn_damping.map_or_else(
+        || "no turn damping".to_string(),
+        |d| {
+            format!(
+                "turn damping above {} rad/s, halved at +{} rad/s",
+                d.deadband_rad_s, d.reference_rad_s
+            )
+        },
+    );
+    log_info!(
+        logger,
+        "[CameraFeederNode] streaming {width}x{height}@{framerate}, stabilized by {imu_topic} \
+         (zoom {}, {} x tau {} s, {turn_damping}, mahony kp {}) at {ros_framerate} fps to \
+         {rtp_destinations} (RTP/JPEG) and image_stabilized/compressed; image_raw/compressed \
+         unstabilized",
+        eis.zoom,
+        eis.smoothing_order.stages(),
+        eis.smoothing_tau_s,
+        mahony.kp,
+    );
+}
+
+/// The publisher of a JPEG topic. SensorData QoS: a best-effort publisher cannot satisfy a
+/// RELIABLE subscriber, so subscribe with SensorData QoS too.
+fn image_publisher(node: &Node, topic: &str) -> Result<Publisher<CompressedImage>, RclrsError> {
+    node.create_publisher(topic.keep_last(5).best_effort().volatile())
+}
+
 /// The stabilized path's codec: `choice` resolved against the elements the GStreamer registry
-/// actually has. Asked of the registry rather than configured, because the same params file runs
-/// on the robot (nvidia runtime, L4T plugins injected) and in the Dev Container (neither).
+/// actually has, because the same params file runs on the robot (L4T plugins injected by the
+/// nvidia runtime) and in the Dev Container (none).
 fn jpeg_codec(choice: JpegCodecChoice, logger: &Logger) -> Result<JpegCodec, Box<dyn Error>> {
     let missing =
         pipeline::missing_nvidia_elements(|name| gst::ElementFactory::find(name).is_some());
@@ -318,15 +307,12 @@ fn parse(description: &str) -> Result<gst::Pipeline, Box<dyn Error>> {
 /// rate, where the element does not exist.
 ///
 /// A sink-pad probe, so a dropped frame never enters the element, nor the queue and decoder after
-/// it on the stabilized path. The probe runs on the one streaming thread that pushes into the
-/// element, so the lock is never contended; it is there because a probe must be `Fn + Sync`.
+/// it on the stabilized path. The lock is never contended; a probe must be `Fn + Sync`.
 ///
-/// A rejected frame is returned as `Handled`, not `Drop`. gstreamer-rs (0.24.5, and 0.25.4 the
-/// same) takes the buffer out of the probe info before calling the probe and, on `Drop`, frees it
-/// and leaves the info's data NULL; GStreamer 1.20's chain path then unrefs that NULL itself, a
-/// `gst_mini_object_unref: assertion 'mini_object != NULL' failed` CRITICAL for every dropped
-/// frame (30 a second on robot01). `Handled` tells the core the probe consumed the buffer, which
-/// is what the binding did, and the flow return stays OK.
+/// A rejected frame is returned as `Handled`, not `Drop`: on `Drop` gstreamer-rs (0.24.5, and
+/// 0.25.4 the same) frees the buffer and GStreamer 1.20 then unrefs the NULL left behind, a
+/// CRITICAL for every dropped frame. `Handled` says the probe consumed the buffer, which is what
+/// the binding did.
 fn limit_rate(pipeline: &gst::Pipeline, config: &PipelineConfig) -> Result<(), Box<dyn Error>> {
     if !pipeline::is_rate_limited(config) {
         return Ok(());
@@ -408,25 +394,15 @@ fn stop(pipeline: &gst::Pipeline, logger: &Logger) {
 
 /// Applies `exposure_override_us` to the streaming camera, now and at every later set.
 ///
-/// The landmark detector sets it while it looks for the dock's marker: auto exposure meters the
-/// whole frame and stops at 8333 µs, and a marker that fills 0.4 % of it burns out (robot01,
-/// 2026-11-11: 51 % of the marker's pixels at 250 and above, its black border gone). Who decides
-/// the exposure is the detector, which knows where the marker is; who writes the camera stays this
-/// node, the only one that has it open.
-///
 /// The write is `v4l2src`'s `extra-controls` property, which GStreamer 1.20 applies at once while
-/// the device is open (`gst_v4l2_object_set_property_helper`), with the same string the capture
-/// starts on and only the exposure changed — so the override can never leave the white balance
-/// or the gain somewhere a second code path chose. It runs on the executor thread, in the
-/// parameter's `on_change`, while the streaming thread dequeues buffers from the same device.
+/// the device is open, with the string the capture starts on and only the exposure changed. It
+/// runs on the executor thread while the streaming thread dequeues buffers from the same device.
 ///
-/// **A failed write is not visible here**: the property set returns nothing, and a control the
-/// driver refuses is a GStreamer warning in its own debug log. The line this logs is what was
-/// asked of the camera; `v4l2-ctl --get-ctrl` is what it did.
+/// **A failed write is not visible here**: the property set returns nothing. The line this logs is
+/// what was asked of the camera; `v4l2-ctl --get-ctrl` is what it did.
 ///
-/// A value from the params file or the command line is applied the same way, once the pipeline
-/// is PLAYING. Under a `source_override` there is no camera: a set is accepted (the detector must
-/// not have to know) and logged as having no effect.
+/// Under a `source_override` there is no camera: a set is accepted (the caller must not have to
+/// know) and logged as having no effect.
 fn follow_exposure_override(
     parameter: &MandatoryParameter<i64>,
     pipeline: &gst::Pipeline,
@@ -470,10 +446,8 @@ fn follow_exposure_override(
              \"{controls}\" in {:.1} ms",
             started.elapsed().as_secs_f64() * 1e3
         );
-        // The warp's frame_time_offset_ns holds half the exposure time and is computed once, from
-        // the configured exposure; an override moves the true middle of exposure by up to 8 ms
-        // without it. Not followed: the fleet runs stabilize off, and the detector only reads
-        // image_raw/compressed, which is never warped.
+        // The warp's frame_time_offset_ns is computed once, from the configured exposure. Not
+        // followed: the fleet runs stabilize off, and the detector reads image_raw/compressed.
         if stabilized && requested_us != 0 && !warned_stabilized.swap(true, Ordering::Relaxed) {
             log_warn!(
                 &logger,
@@ -534,7 +508,7 @@ fn imu_subscription(
                 condvar.notify_all();
             } else {
                 log_warn!(
-                    logger.throttle(Duration::from_secs(5)),
+                    logger.throttle(LOG_THROTTLE),
                     "[ImuSubscription] dropped a sample that is not newer than the previous one \
                      (or not finite); stamp {stamp_ns}"
                 );
@@ -544,24 +518,16 @@ fn imu_subscription(
 }
 
 /// Publishes the calibration once, latched, and returns the publisher that holds it; `None` (with
-/// the reason logged) when there is no calibration that describes the published image.
+/// the reason logged) when there is no calibration that describes `image_raw/compressed`.
 ///
-/// Latched rather than beside every frame, because the calibration is fixed for the node's life.
-/// The cost is on the subscriber side: only a TRANSIENT_LOCAL subscriber gets the sample after it
-/// went out (a volatile one matches and receives nothing, so it looks like a missing calibration),
-/// and nothing pairs an image with it by stamp — the header stamp is the node's start. A bag
-/// replay delivers it only with a QoS override marking the topic transient local.
+/// Only a TRANSIENT_LOCAL subscriber gets the sample after it went out, and nothing pairs an image
+/// with it by stamp: the header stamp is the node's start.
 ///
-/// None of the failures stops the node: the camera still serves the WebRTC view and the image
-/// topic without a calibration, and an exit would only respawn into the same file.
-///
-/// `stabilize` does not change it: `image_raw/compressed` is the camera's own JPEG in both modes.
-/// Until 2026-10-20 the stabilized path published the warped frames there and so no
-/// `camera_info` at all; `image_stabilized/compressed`, where they go now, has none, since a
-/// rotation that changes per frame and the `zoom` leave no fixed K and D to describe it.
+/// None of the failures stops the node: the camera still serves its streams without a
+/// calibration, and an exit would only respawn into the same file.
 fn camera_info_publisher(
     node: &Node,
-    config: &parameters::Config,
+    config: &Config,
 ) -> Result<Option<Publisher<CameraInfo>>, RclrsError> {
     let path = config.camera_info_file.as_str();
     if path.is_empty() {
@@ -634,20 +600,27 @@ enum StampSource {
     Table(SharedStamps),
 }
 
+/// The capture stamp of the frame in `buffer`, read off the pipeline `sink` is on: both its clock
+/// and its base time are the sink's too, so a callback needs no pipeline reference. `ros_now` must
+/// have been read just before the call.
+fn capture_stamp_ns(sink: &gst_app::AppSink, buffer: &gst::BufferRef, ros_now: i64) -> i64 {
+    let timing = FrameTiming {
+        clock_now: sink.clock().map(|clock| clock.time().nseconds()),
+        base_time: sink.base_time().map(gst::ClockTime::nseconds),
+        pts: buffer.pts().map(gst::ClockTime::nseconds),
+    };
+    stamp::capture_stamp_ns(ros_now, timing)
+}
+
 /// The appsink callbacks: each sample becomes one `CompressedImage`, published on the streaming
 /// thread.
 ///
-/// The JPEG bytes are copied once, into the message; nothing is decoded. A publish error is logged
-/// (throttled) and the frame dropped — returning an error to GStreamer would stop the whole
-/// pipeline, the RTP branch with it.
-///
-/// The pipeline clock and base time are read off the appsink itself, which the pipeline hands both
-/// to when it goes PLAYING. The closure must not capture the pipeline: the pipeline owns the
-/// appsink and the appsink owns this closure, so a captured pipeline would be a reference cycle
-/// that is never freed.
+/// A publish error is logged (throttled) and the frame dropped: returning an error to GStreamer
+/// would stop the whole pipeline, the RTP branch with it. The closure must not capture the
+/// pipeline, which owns the appsink, which owns the closure: a cycle that is never freed.
 ///
 /// The first-frame log is a flag of this closure's, not `logger.once()`: rclrs keeps `once` per
-/// call site, and with `stabilize` on two of these closures share the call site, one per topic.
+/// call site, and with `stabilize` on two of these closures share it.
 fn frame_publisher(
     publisher: Publisher<CompressedImage>,
     clock: Clock,
@@ -665,18 +638,9 @@ fn frame_publisher(
             };
             let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
 
-            // Read both clocks back to back, so the age measured on the pipeline clock and the
-            // node time it is subtracted from describe the same instant.
             let ros_now = clock.now().nsec;
             let stamp_ns = match &stamp_source {
-                StampSource::PipelineClock => {
-                    let timing = FrameTiming {
-                        clock_now: sink.clock().map(|c| c.time().nseconds()),
-                        base_time: sink.base_time().map(gst::ClockTime::nseconds),
-                        pts: buffer.pts().map(gst::ClockTime::nseconds),
-                    };
-                    stamp::capture_stamp_ns(ros_now, timing)
-                }
+                StampSource::PipelineClock => capture_stamp_ns(sink, buffer, ros_now),
                 StampSource::Table(table) => buffer
                     .pts()
                     .and_then(|pts| {
@@ -687,7 +651,7 @@ fn frame_publisher(
                     })
                     .unwrap_or_else(|| {
                         log_warn!(
-                            logger.throttle(Duration::from_secs(5)),
+                            logger.throttle(LOG_THROTTLE),
                             "[CameraFeederNode] no capture stamp recorded for this frame; \
                              stamped on arrival"
                         );
@@ -716,7 +680,7 @@ fn frame_publisher(
                 }
                 Ok(()) => {}
                 Err(err) => log_warn!(
-                    logger.throttle(Duration::from_secs(5)),
+                    logger.throttle(LOG_THROTTLE),
                     "[CameraFeederNode] publish on {topic} failed, frame dropped: {err}",
                 ),
             }

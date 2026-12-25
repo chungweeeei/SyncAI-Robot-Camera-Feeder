@@ -45,23 +45,15 @@ pub enum Exposure {
     Manual { time_100us: u32 },
 }
 
-/// Shortest exposure an `exposure_override_us` is clamped to. Direct sun on the dock's marker read
-/// 10/10 at 4000 µs and below (SyncAI-Robot-Charger, doc/experiments.md); 100 µs is the one
-/// V4L2 step (`exposure_time_absolute` counts 100 µs) and the charger's own floor.
+/// Shortest exposure an `exposure_override_us` is clamped to: the one V4L2 step.
 pub const EXPOSURE_OVERRIDE_MIN_US: i64 = 100;
 /// Longest exposure an `exposure_override_us` is clamped to: one frame period at the sensor's
-/// 60 fps. A longer one is not a darker-scene setting but a slower camera (20 000 µs and above
-/// measured below 60 Hz on this sensor), and the RTP branch carries every frame.
+/// 60 fps. A longer one slows the camera down, and the RTP branch carries every frame.
 pub const EXPOSURE_OVERRIDE_MAX_US: i64 = 16_600;
 
-/// The exposure an `exposure_override_us` value asks for: `None` at 0 (no override, the
-/// configured exposure stands), else manual at the request clamped to
-/// [`EXPOSURE_OVERRIDE_MIN_US`] ..= [`EXPOSURE_OVERRIDE_MAX_US`] and rounded to the driver's
-/// 100 µs step.
-///
-/// Microseconds in, so a caller (the landmark detector) needs neither the 100 µs unit nor the
-/// UVC menu's polarity; both stay in this file. A negative request never gets here: the
-/// parameter's validator refuses it.
+/// The exposure an `exposure_override_us` value asks for: `None` at 0 (no override), else manual
+/// at the request clamped to [`EXPOSURE_OVERRIDE_MIN_US`] ..= [`EXPOSURE_OVERRIDE_MAX_US`] and
+/// rounded to the driver's 100 µs step. The parameter's validator refuses a negative request.
 #[must_use]
 pub fn exposure_override(requested_us: i64) -> Option<Exposure> {
     if requested_us <= 0 {
@@ -74,8 +66,7 @@ pub fn exposure_override(requested_us: i64) -> Option<Exposure> {
 }
 
 /// `base` with its exposure replaced by what `exposure_override_us` asks for, or `base` itself at
-/// 0. Everything else (white balance, gain, flicker) is the configured value either way, so the
-/// string written while streaming is the capture-start string with one field changed.
+/// 0. Everything else is the configured value either way.
 #[must_use]
 pub fn with_exposure_override(base: &SensorControls, requested_us: i64) -> SensorControls {
     SensorControls {
@@ -170,17 +161,13 @@ impl PowerLineFrequency {
 
 /// Sensor controls written through `v4l2src extra-controls` when capture starts.
 ///
-/// Ported from the WebRTC worker (`internal/config/config.go`, `internal/proc/video.go`), whose
-/// defaults were measured on this camera. They are not decorative: UVC control state lives in the
-/// camera firmware and survives open/close, so a process that sets nothing inherits whatever the
-/// last one left behind — on this fleet that was manual exposure at 4 ms and white balance frozen
-/// at 4000 K, an image both very dark and very blue.
+/// The defaults are the WebRTC worker's (`internal/config/config.go`), measured on this camera.
+/// UVC control state lives in the camera firmware and survives open/close, so a process that sets
+/// nothing inherits whatever the last one left behind.
 ///
-/// The modes are enums rather than the raw V4L2 numbers because the raw numbers are a trap: the
-/// two switches disagree on polarity (`auto_exposure` is a UVC menu where 0 = auto, while
-/// `white_balance_automatic` is a boolean where 1 = auto). The numbers appear only in
-/// [`sensor_controls`], where the string is rendered, and in `parameters.rs`, where the params file
-/// is parsed.
+/// The modes are enums because the two switches disagree on polarity: `auto_exposure` is a UVC
+/// menu where 0 = auto, `white_balance_automatic` a boolean where 1 = auto. The raw numbers appear
+/// only in [`sensor_controls`] and where `parameters.rs` parses the params file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SensorControls {
     pub exposure: Exposure,
@@ -194,12 +181,9 @@ impl Default for SensorControls {
     fn default() -> Self {
         Self {
             exposure: Exposure::Auto,
-            // Manual at 5200 K, measured on the robot rather than guessed: the camera's AWB
-            // settles distinctly blue under the lab's fluorescent lighting, and 5200 K sits
-            // between the neutral points measured against a white wall (5040 K) and a grey carpet
-            // (5410 K). Fixed also because AWB retunes as the frame fills with a coloured wall,
-            // shifting the colour while nothing in the scene changed. See the worker's config.go
-            // for the full sweep.
+            // Between the neutral points of a white wall (5040 K) and a grey carpet (5410 K) under
+            // the lab's lights. Fixed because AWB settles blue there, and retunes as the frame
+            // fills with a coloured wall.
             white_balance: WhiteBalance::Manual {
                 kelvin: DEFAULT_WHITE_BALANCE_KELVIN,
             },
@@ -219,9 +203,9 @@ pub struct PipelineConfig {
     pub width: u32,
     pub height: u32,
     pub framerate: u32,
-    pub rtp_host: String,
-    pub rtp_port: u16,
-    /// Further receivers of the same RTP stream, beside `rtp_host:rtp_port`; see [`rtp_branch`].
+    /// The WebRTC worker's destination.
+    pub rtp_worker: RtpClient,
+    /// Further receivers of the same RTP stream; see [`rtp_branch`].
     pub rtp_extra_clients: Vec<RtpClient>,
     /// Rate of the ROS branch. At or above `framerate` the branch carries every frame and has no
     /// rate limit at all.
@@ -232,6 +216,19 @@ pub struct PipelineConfig {
     /// `videotestsrc is-live=true ! video/x-raw,format=YUY2,width=1280,height=720,framerate=60/1 ! jpegenc`.
     pub source_override: String,
     pub sensor_controls: SensorControls,
+}
+
+impl PipelineConfig {
+    /// Everywhere the RTP stream goes, the worker first, as `host:port` separated by commas:
+    /// `multiudpsink`'s own `clients` format.
+    #[must_use]
+    pub fn rtp_destinations(&self) -> String {
+        std::iter::once(&self.rtp_worker)
+            .chain(&self.rtp_extra_clients)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 /// One RTP destination, already validated (see `parameters.rs`): a host with no `:`, `,`, `"` or
@@ -284,19 +281,10 @@ const LEAKY_QUEUE: &str =
 
 /// Drops the buffers the camera's driver flagged broken, before anything else sees them.
 ///
-/// This camera starts most streams with four 0-byte buffers, flagged CORRUPTED (the UVC driver's
-/// frame-error flag) and stamped PTS 0: on 4 of 5 starts on robot01, and about half in earlier
-/// counts. Let through, each consumer met them differently:
-///
-/// - the ROS branch published them as empty `CompressedImage`s (the log said "first frame
-///   published (0 bytes)"), which a subscriber that decodes them fails on;
-/// - `rtpjpegpay` rejected them with an "Unsupported JPEG" bus WARNING;
-/// - `nvv4l2decoder` failed with "Failed to process frame" — a bus error, so an exit and a
-///   respawn — on 4 of 8 starts. Dropped by their flag, 0 of 20 starts failed.
-///
-/// A frame the driver marks broken mid-stream (a truncated JPEG) goes the same way, on both
-/// branches. One element at the head rather than one per consumer, so a branch added later cannot
-/// forget it; it used to sit in front of `nvv4l2decoder` alone.
+/// This camera starts most streams with four 0-byte buffers, flagged CORRUPTED and stamped PTS 0.
+/// Let through, they are published as empty `CompressedImage`s, and `nvv4l2decoder` fails on them
+/// with a bus error, so an exit and a respawn, on about half the starts. At the head rather than
+/// per consumer, so a branch added later cannot forget it.
 const DROP_CORRUPTED: &str = "identity drop-buffer-flags=corrupted";
 
 /// Builds the description handed to `gst::parse::launch`.
@@ -337,30 +325,19 @@ pub fn build_pipeline_string(config: &PipelineConfig) -> String {
 ///                                                └─ queue ! appsink name=stabilized
 /// ```
 ///
-/// The warped image is for people to look at: it feeds the RTP branch (the operator's WebRTC
-/// view) and `image_stabilized/compressed` (recording that view, e.g. for `tools/eis_fit.py
-/// residual --stabilized`). `image_raw/compressed` is teed off *before* the decoder and carries
-/// the camera's JPEG untouched, exactly as the passthrough does: a warped frame is a virtual camera
-/// rotated by up to the zoom's margin (~6°) away from the physical one, magnified by `zoom` and
-/// resampled through a pinhole model over a distorted lens, so neither `camera_info` nor the TF of
-/// the camera's frame describe it, and a consumer projecting lidar points into it (the semantic
-/// mapping) misplaces them by tens of pixels. The rotation it removes is what the LIO pose at the
-/// frame's stamp already accounts for.
+/// The warped image is for people to look at. `image_raw/compressed` is teed off *before* the
+/// decoder because `camera_info` and the camera's TF describe only the unwarped frame: a warped
+/// one is rotated per frame by up to the zoom's margin and magnified by `zoom`, so a consumer
+/// projecting lidar points into it misplaces them by tens of pixels.
 ///
-/// The rate limit sits *before* the tee, so only `ros_framerate` frames per second are decoded,
-/// warped and re-encoded — and the RTP branch, downstream of the warp, carries that rate too
-/// rather than `framerate`. The queue in front of the decoder moves decoding off the capture
-/// thread and drops rather than blocks when the warp falls behind, as the tee queues do; the ROS
-/// branch's leaky queue keeps a slow publish from stalling the warp, and the warp from stalling
-/// the publish.
+/// The rate limit sits before the tee, so only `ros_framerate` frames per second are decoded,
+/// warped and re-encoded, and the RTP branch carries that rate too. Every queue is leaky: a
+/// branch that falls behind loses frames instead of stalling the capture or the other branch.
 ///
-/// The decoder and encoder are `codec`'s; see [`decoder`] and [`encoder`]. Either way the warp
-/// sees system-memory I420 and the encoder is handed system-memory I420, so nothing between the
-/// two appsink/appsrc ends depends on the codec.
+/// The warp reads and writes system-memory I420 whatever the `codec`.
 ///
-/// The appsrc is live with `do-timestamp=false`: the warp sets each buffer's PTS to the capture
-/// pipeline's, so running time stays monotonic for `rtpjpegpay`. `block=false` with a leaky
-/// two-buffer queue inside the appsrc: a slow encoder loses frames, never stalls the warp.
+/// The appsrc has `do-timestamp=false` because the warp sets each buffer's PTS to the capture
+/// pipeline's, and `block=false` so that a slow encoder loses frames rather than stalls the warp.
 #[must_use]
 pub fn build_stabilized_pipelines(
     config: &PipelineConfig,
@@ -393,26 +370,17 @@ pub fn build_stabilized_pipelines(
 
 /// JPEG in, system-memory I420 out.
 ///
-/// Software: `jpegdec` (1.20) emits I420 for every YCbCr JPEG, 4:2:2 included (it halves the
-/// chroma rows), so the `format=I420` caps are an assertion the warp relies on, not a conversion.
+/// Software: `jpegdec` (1.20) emits I420 for every YCbCr JPEG, 4:2:2 included, so the
+/// `format=I420` caps are an assertion the warp relies on, not a conversion.
 ///
-/// NVIDIA: `nvv4l2decoder` emits NVMM in the JPEG's own sampling (Y42B for this camera), which
-/// the CPU cannot read, so `nvvidconv` converts it to I420 and copies it out to system memory —
-/// most of what the chain still costs (measured on the AGX Orin with this camera's frames:
-/// decoding to NVMM ~1 ms, the copy-out ~2.5 ms). Reading NVMM in place would need the
-/// NvBufSurface C API, i.e. unsafe FFI, which this crate forbids. The full range survives: the
-/// decoder tags it and the copy keeps 0–255.
+/// NVIDIA: `nvv4l2decoder` emits NVMM in the JPEG's own sampling, which the CPU cannot read, so
+/// `nvvidconv` converts it to I420 and copies it out to system memory. Reading NVMM in place would
+/// need unsafe FFI, which this crate forbids. `nvjpegdec` cannot emit system memory for this
+/// camera's 4:2:2 JPEG.
 ///
-/// `nvv4l2decoder` must never see the camera's empty start-of-stream buffers, which fail it on
-/// about half the starts; [`DROP_CORRUPTED`] at the head of the capture pipeline removes them
-/// before the decoder. `jpegdec` shrugs them off.
-///
-/// `jpegparse` also gets past the empty buffers, and must not be used for it: in 1.20 it discards
-/// the upstream PTS and interpolates from the caps' framerate, seeded by the first buffer it sees
-/// (an empty one, PTS 0). Every capture stamp then came out late by the time to the first real
-/// frame (~145 ms) plus one frame period for every frame dropped upstream — 143 ms steady on the
-/// robot at 30 fps, 7.6 s after half a minute when the warp fell behind — and the warp used the
-/// IMU orientation of the wrong instant.
+/// Never `jpegparse`: in 1.20 it discards the upstream PTS and interpolates from the caps'
+/// framerate, so every capture stamp is late (143 ms and growing on the robot) and the warp uses
+/// the IMU orientation of the wrong instant, without any error.
 fn decoder(codec: JpegCodec) -> &'static str {
     match codec {
         JpegCodec::Software => "jpegdec ! video/x-raw,format=I420",
@@ -420,10 +388,9 @@ fn decoder(codec: JpegCodec) -> &'static str {
     }
 }
 
-/// System-memory I420 in, JPEG out. Both encoders default to quality 85 and the output was the
-/// same (39.7 dB against the source on a camera frame, vs 39.6 for `jpegenc`), so `jpeg_codec`
-/// does not change the image. `nvjpegenc` takes system memory directly; an `nvvidconv` to NVMM in
-/// front of it only added a copy (2.5 ms vs 1.5 ms per frame).
+/// System-memory I420 in, JPEG out. Both encoders default to quality 85, so `jpeg_codec` does not
+/// change the image. `nvjpegenc` takes system memory directly; an `nvvidconv` to NVMM in front of
+/// it is slower.
 fn encoder(codec: JpegCodec) -> &'static str {
     match codec {
         JpegCodec::Software => "jpegenc",
@@ -458,28 +425,15 @@ fn source(config: &PipelineConfig) -> String {
 /// `rtp_extra_clients` when there are any.
 ///
 /// Another receiver cannot share the worker's port: `udpsink` sends unicast, and a second socket
-/// bound to 5008 (with `reuse`) would take some of the datagrams from the worker rather than get a
-/// copy of each. `multiudpsink` payloads once and sends every packet to each client, so a further
-/// receiver costs a `sendto` per packet and nothing upstream. Without extra clients the branch is
-/// the `udpsink` it always was, byte for byte, so the worker's path does not change by default.
-/// A client with nothing listening is harmless: the socket is not connected, so no ICMP error
-/// comes back to it.
+/// bound to it would take datagrams from the worker rather than get a copy of each.
+/// `multiudpsink` payloads once and sends every packet to each client. One with nothing
+/// listening is harmless.
 fn rtp_branch(config: &PipelineConfig) -> String {
     let sink = if config.rtp_extra_clients.is_empty() {
-        format!(
-            "udpsink host=\"{}\" port={}",
-            config.rtp_host, config.rtp_port
-        )
+        let RtpClient { host, port } = &config.rtp_worker;
+        format!("udpsink host=\"{host}\" port={port}")
     } else {
-        let primary = RtpClient {
-            host: config.rtp_host.clone(),
-            port: config.rtp_port,
-        };
-        let clients: Vec<String> = std::iter::once(&primary)
-            .chain(&config.rtp_extra_clients)
-            .map(ToString::to_string)
-            .collect();
-        format!("multiudpsink clients=\"{}\"", clients.join(","))
+        format!("multiudpsink clients=\"{}\"", config.rtp_destinations())
     };
     format!("t. ! {LEAKY_QUEUE} ! rtpjpegpay pt=26 ! {sink} sync=false async=false")
 }
@@ -494,11 +448,9 @@ pub fn is_rate_limited(config: &PipelineConfig) -> bool {
 /// ` ! identity name=rate_limit` when [`is_rate_limited`], or nothing when every frame is carried.
 ///
 /// The element itself passes everything; the node's probe on it does the dropping. It is not
-/// `videorate drop-only=true`, which keeps the right frames but restamps each one onto its own
-/// output grid — up to a capture period early, by an amount that changes with every start — and
-/// so broke the capture stamps (`rate_limit.rs` has the measurement). No capsfilter follows it
-/// either: the caps keep the capture `framerate`, because a lower one there would be negotiated
-/// back to `v4l2src`, which the sensor does not offer.
+/// `videorate drop-only=true`, which restamps every frame it keeps (see `rate_limit.rs`). No
+/// capsfilter follows it: a lower framerate in the caps would be negotiated back to `v4l2src`,
+/// which the sensor does not offer.
 fn rate_limit(config: &PipelineConfig) -> String {
     if is_rate_limited(config) {
         format!(" ! identity name={RATE_LIMIT_NAME}")
@@ -522,8 +474,10 @@ mod tests {
             width: 1280,
             height: 720,
             framerate: 60,
-            rtp_host: "127.0.0.1".to_string(),
-            rtp_port: 5008,
+            rtp_worker: RtpClient {
+                host: "127.0.0.1".to_string(),
+                port: 5008,
+            },
             rtp_extra_clients: Vec::new(),
             ros_framerate: 60,
             source_override: String::new(),
