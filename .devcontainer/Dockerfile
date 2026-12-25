@@ -25,13 +25,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # `v1_20` feature and nothing newer.
 #   - libgstreamer1.0-dev / libgstreamer-plugins-base1.0-dev : what the crates' build scripts find
 #                                                              through pkg-config (core + appsink)
-#   - plugins-base : appsink, videorate
-#   - plugins-good : v4l2src, jpegenc, rtpjpegpay / rtpjpegdepay, udpsink / udpsrc
-#   - plugins-bad  : jpegparse (the fallback in PROPOSAL.md §8 item 2)
+#   - plugins-base : appsink, videotestsrc
+#   - plugins-good : v4l2src, jpegdec / jpegenc, rtpjpegpay / rtpjpegdepay, udpsink / udpsrc
+#   - plugins-bad  : h265parse, for the M20's RTSP source
 #   - tools        : gst-launch-1.0 / gst-inspect-1.0
 #   - v4l-utils    : v4l2-ctl, to read back what the ISP controls were left at
-# There is no camera on a development machine; videotestsrc ! jpegenc (plugins-base/-good) stands
-# in for v4l2src there.
+# There is no camera on a development machine; videotestsrc ! jpegenc stands in for v4l2src there.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
         libgstreamer1.0-dev \
