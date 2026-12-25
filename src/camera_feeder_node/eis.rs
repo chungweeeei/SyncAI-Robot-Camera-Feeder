@@ -61,17 +61,10 @@ impl Intrinsics {
 /// How many first-order stages the virtual camera's low-pass cascades.
 ///
 /// What the image shows is the virtual camera's own motion, so the residual shake is the
-/// low-pass's gain at the gait frequency, `1/√(1+(ωτ)²)` per stage (robot01 trots with its pitch,
-/// the vertical image motion, at 3.8 Hz and its yaw at 1.9 Hz). Replayed on the dp1f_with_image
-/// bag (`tools/eis_fit.py filters`), one stage at τ 0.5 s left 17 % of the vertical gait-band
-/// shake wherever the clamp was not holding the view, two at τ 0.35 s 10.5 %, for following a
-/// steady pan 0.7 s behind rather than 0.5 s. Two equal stages are critically damped, so the view
-/// never overshoots and swings back when a turn ends.
-///
-/// Wherever the clamp *is* holding it, the real camera's shake goes straight through whatever
-/// the order: turns use up the zoom's margin (11-13 % of that bag's frames, a little more the
-/// longer the lag), which is why the bag's overall vertical residual only went from 1.73 px to
-/// 1.64 px.
+/// low-pass's gain at the gait frequency, `1/√(1+(ωτ)²)` per stage, for following a steady pan
+/// `stages × τ` behind. Two equal stages are critically damped, so the view never overshoots when
+/// a turn ends. While the clamp holds the view (turns use up the zoom's margin) the real camera's
+/// shake goes straight through, whatever the order. Measurements: docs/stabilization-tuning.md.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmoothingOrder {
     First,
@@ -90,25 +83,17 @@ impl SmoothingOrder {
 
 /// Shortens the virtual camera's low-pass while the robot turns.
 ///
-/// A plain low-pass follows a steady turn `stages × τ` behind, which at robot01's 0.5 rad/s is
-/// 20°, so every turn ran the view into the clamp (what the zoom hides, ~6°) and held it there;
-/// when the turn ended, the view slid the last 6° after a robot that had already stopped, for
-/// ~1.5 s at 2 × 0.35 s. Operators saw that as an image that kept flowing after the turn. Here
+/// A plain low-pass follows a steady turn `stages × τ` behind, 20° at robot01's 0.5 rad/s: the
+/// turn runs the view into the clamp, and the view slides on after the robot has stopped. Here
 /// each stage's τ is divided by `1 + (excess / reference)²`, where `excess` is how far the turn
-/// rate is above `deadband_rad_s`, so the view keeps up with a turn and has little left to catch
-/// up when it ends.
+/// rate is above `deadband_rad_s`, so the view keeps up with a turn.
 ///
-/// The turn rate is the heading's (rotation about world z, see [`heading`]) through two
-/// first-order stages of `rate_tau_s`, because the gait sways the heading too: on robot01 at
-/// 1.9 Hz and up to ~0.4 rad/s, which unfiltered would shorten τ at every step and let the sway
-/// through. The deadband keeps what the low-pass leaves of the sway (and slow drift) from
-/// shortening τ while walking straight. Shortening τ costs little in a turn anyway: there the
-/// clamp used to hold the view, and the real camera's shake went straight through it.
+/// The turn rate is the heading's (see [`heading`]) through two first-order stages of
+/// `rate_tau_s`, because the gait sways the heading too (1.9 Hz, up to ~0.4 rad/s); the deadband
+/// keeps what is left of the sway from shortening τ while walking straight.
 ///
-/// Every stage stays a first-order low-pass, only with a varying τ, so a turn's end is still
-/// approached without overshoot. A feed-forward of the turn rate (zero lag in a steady turn) was
-/// tried and rejected: it overshot every turn's end by 5-7°, the swing back being worse than the
-/// slide.
+/// Every stage stays a first-order low-pass, so a turn's end is approached without overshoot. A
+/// feed-forward of the turn rate was tried and overshot it by 5-7°.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TurnDamping {
     /// Time constant of each of the two stages the heading rate is low-passed through.
@@ -271,8 +256,8 @@ impl Stabilizer {
     /// so does everything between them.
     fn covers(&self, q_s: Quat, q_imu: Quat) -> bool {
         let r = self.optical_rotation(q_s, q_imu);
-        // H⁻¹ = K · Rᵀ · K_out⁻¹.
-        let inverse = self.config.intrinsics.matrix() * r.transpose() * self.k_out.inverse();
+        // H⁻¹: the same re-projection, from the virtual camera back to the real one.
+        let inverse = homography(&self.k_out, &self.config.intrinsics, &r.transpose());
         let (right, bottom) = (
             f64::from(self.config.width) - 0.5,
             f64::from(self.config.height) - 0.5,
@@ -326,9 +311,8 @@ pub fn homography(k_in: &Intrinsics, k_out: &Intrinsics, r: &Mat3) -> Mat3 {
 ///
 /// Measured where the output's edge is, not at its centre: the output edge sits at
 /// `atan(half / (f · zoom))` off the axis and the frame's at `atan(half / f)`, and the difference
-/// is what a rotation may use. Until 2026-10-20 this was the margin's angle at the centre,
-/// `atan(half · (1 - 1/zoom) / f)`, which at fx 675 and zoom 1.3 allowed 7.0° of tilt where
-/// 5.8° fit, and a clamped tilt showed a black band at the top or bottom edge.
+/// is what a rotation may use. The margin's angle at the centre is larger, and a tilt clamped to
+/// it shows a black band.
 #[must_use]
 pub fn hidden_angles(intrinsics: &Intrinsics, zoom: f64, width: u32, height: u32) -> (f64, f64) {
     let zoom = zoom.max(1.0);

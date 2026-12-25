@@ -2,8 +2,8 @@
 //!
 //! A frame is stamped with when it was captured, not when it reached the node: the node clock's
 //! current time minus the frame's age on the pipeline clock. The age is what USB transfer, the tee
-//! and the queue added, and it varies frame to frame, so stamping on arrival (what
-//! `vizionsdk_ros2` does with `this->now()`) carries that jitter into every consumer.
+//! and the queue added, and it varies frame to frame, so stamping on arrival would carry that
+//! jitter into every consumer.
 //!
 //! The two clocks are never compared directly — the pipeline clock is monotonic and the node clock
 //! is ROS time — only the *difference* between two readings of the pipeline clock crosses over.

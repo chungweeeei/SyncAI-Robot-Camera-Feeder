@@ -6,11 +6,11 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use rclrs::*;
 
+use super::LOG_THROTTLE;
+
 /// How long each bus poll blocks before the watcher re-checks whether it should stop. Short enough
 /// that dropping the node is not perceptibly delayed, long enough not to spin.
 const POLL_INTERVAL: gst::ClockTime = gst::ClockTime::from_mseconds(200);
-
-const WARNING_THROTTLE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Watches the pipeline bus and ends the process on a fatal error.
 ///
@@ -90,7 +90,7 @@ fn watch(pipeline: &gst::Pipeline, logger: &Logger, stop: &AtomicBool) {
                 // Throttled: a warning about the stream (rtpjpegpay rejecting a frame, say) repeats
                 // for every frame, 60 times a second.
                 log_warn!(
-                    logger.throttle(WARNING_THROTTLE),
+                    logger.throttle(LOG_THROTTLE),
                     "[BusWatch] warning from {source}: {} ({})",
                     warning.error(),
                     warning.debug().as_deref().unwrap_or("no debug info"),
@@ -118,9 +118,7 @@ fn watch(pipeline: &gst::Pipeline, logger: &Logger, stop: &AtomicBool) {
 fn exit(pipeline: &gst::Pipeline, logger: &Logger) -> ! {
     // NULL first: it is what closes the V4L2 fd. The process exit would close it too, but this way
     // the camera is free before the respawned node tries to open it.
-    if let Err(err) = pipeline.set_state(gst::State::Null) {
-        log_error!(logger, "[BusWatch] pipeline did not reach NULL: {err}");
-    }
+    super::stop(pipeline, logger);
     log_error!(
         logger,
         "[BusWatch] exiting so the launch file can respawn the node"

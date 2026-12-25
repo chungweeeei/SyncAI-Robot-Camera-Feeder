@@ -1,16 +1,12 @@
 //! The camera's calibration, read from the YAML that `camera_calibration` writes (its
-//! `ost.yaml`), for the `camera_info` published beside every image.
+//! `ost.yaml`), for the latched `camera_info`.
 //!
-//! The file is per camera, not per package: the intrinsics belong to one physical lens and
-//! sensor, so they live outside this repo (the launch file points at the robot's own copy) and
-//! the params file only names the path. The format is the calibrator's own rather than ROS
-//! parameters, so a fresh calibration is dropped in as it comes out, the same file
-//! `camera_info_manager` reads in C++.
+//! The file belongs to one physical camera, so it lives outside this repo and is only named by a
+//! parameter; the format is the calibrator's own, so a fresh one is dropped in as it comes out.
 //!
-//! Every check here guards a `camera_info` that would be wrong rather than absent, and wrong is
-//! the worse of the two: a consumer projecting points with a K for another resolution or a
-//! truncated distortion vector mislabels pixels without any error. So a file that fails one is
-//! rejected whole, and the node publishes no `camera_info` at all.
+//! Every check here guards a `camera_info` that would be wrong rather than absent: a consumer
+//! projecting points with a K for another resolution mislabels pixels without any error. A file
+//! that fails one is rejected whole.
 //!
 //! Pure: no ROS or GStreamer types; tested on calibration text.
 

@@ -1,13 +1,10 @@
 //! The bridge between the two stabilized pipelines: the raw appsink's callback, which warps each
 //! decoded frame by the IMU orientation and pushes it into the output pipeline's appsrc.
 //!
-//! Runs on the capture pipeline's streaming thread that delivers the decoded frames (the queue's
-//! in front of `jpegdec`, or `nvv4l2decoder`'s own output thread), with the warp itself fanned
-//! out across rayon's workers. Like `frame_publisher`, it must never return an error to
-//! GStreamer — that would stop the capture — and must not capture either pipeline: the capture
-//! pipeline owns the appsink, the appsink owns this closure, and the closure owning the pipeline
-//! would be a cycle. Holding the output pipeline's *appsrc* is fine: a child element does not own
-//! its parent.
+//! Runs on the capture pipeline's streaming thread that delivers the decoded frames, with the warp
+//! itself fanned out across rayon's workers. Like `frame_publisher`, it must never return an error
+//! to GStreamer (that would stop the capture) and must not capture either pipeline (a reference
+//! cycle). Holding the output pipeline's *appsrc* is fine: a child element does not own its parent.
 //!
 //! Not pure (GStreamer buffers, locks, a clock), so it is kept to glue: the orientation lookup is
 //! `imu.rs`, the homography `eis.rs`, the pixels `warp.rs`, the stamp `stamp.rs`.
@@ -17,29 +14,25 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
-use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 // VideoFrameExt: plane_stride() and friends on a VideoFrameRef.
 use gstreamer_video::prelude::*;
 use rclrs::*;
 
+use super::LOG_THROTTLE;
 use super::eis::Stabilizer;
 use super::imu::{OrientationAt, SharedImu};
 use super::math::Mat3;
-use super::stamp::{self, FrameTiming};
 use super::warp::{self, Plane, PlaneMut};
 
-const LOG_THROTTLE: Duration = Duration::from_secs(5);
 const STATS_THROTTLE: Duration = Duration::from_secs(30);
 
 /// The capture stamps of the frames in flight between the two pipelines, keyed by PTS.
 ///
 /// The capture stamp is computed here, on the capture pipeline's clock, but published (on
 /// `image_stabilized/compressed`) from the output pipeline's appsink, which runs on a different
-/// clock with a different base time. The PTS is the one thing that crosses unchanged (`jpegenc`,
-/// `tee` and `queue` all keep it), so the stamp travels beside the buffer in this table rather
-/// than on it. `image_raw/compressed` does not need it: its appsink is on the capture pipeline.
+/// clock with a different base time. The PTS is the one thing that crosses unchanged.
 #[derive(Debug, Default)]
 pub struct StampTable {
     entries: VecDeque<(u64, i64)>,
@@ -109,14 +102,8 @@ pub fn raw_frame_warper(
                 return Ok(gst::FlowSuccess::Ok);
             };
 
-            // The capture stamp, exactly as the passthrough path computes it.
             let ros_now = clock.now().nsec;
-            let frame_timing = FrameTiming {
-                clock_now: sink.clock().map(|c| c.time().nseconds()),
-                base_time: sink.base_time().map(gst::ClockTime::nseconds),
-                pts: buffer.pts().map(gst::ClockTime::nseconds),
-            };
-            let stamp_ns = stamp::capture_stamp_ns(ros_now, frame_timing);
+            let stamp_ns = super::capture_stamp_ns(sink, buffer, ros_now);
             let frame_time_ns = stamp_ns.saturating_add(timing.frame_time_offset_ns);
             // Capture to here: the transfer, the capture queue and the decoder — the one figure
             // that tells the jpeg_codec choices apart on a running robot.
@@ -126,14 +113,8 @@ pub fn raw_frame_warper(
             let orientation = orientation_at(&imu, frame_time_ns, timing.max_imu_wait);
             let wait_ms = waited.elapsed().as_secs_f64() * 1e3;
 
-            let homography = match orientation {
-                OrientationAt::Interpolated(q) | OrientationAt::Extrapolated { q, .. } => {
-                    if !stabilizing {
-                        log_info!(&logger, "[WarpBridge] IMU samples arriving; stabilizing");
-                        stabilizing = true;
-                    }
-                    stabilizer.correction(frame_time_ns, q)
-                }
+            let orientation = match orientation {
+                OrientationAt::Interpolated(q) | OrientationAt::Extrapolated { q, .. } => Some(q),
                 OrientationAt::Stale { age_ns } => {
                     log_warn!(
                         logger.throttle(LOG_THROTTLE),
@@ -141,16 +122,23 @@ pub fn raw_frame_warper(
                          passing frames through unstabilized",
                         age_ns / 1_000_000,
                     );
-                    stabilizing = false;
-                    stabilizer.reset();
-                    stabilizer.passthrough()
+                    None
                 }
                 OrientationAt::Empty => {
                     log_warn!(
                         logger.throttle(LOG_THROTTLE),
                         "[WarpBridge] no IMU samples yet; passing frames through unstabilized"
                     );
-                    stabilizing = false;
+                    None
+                }
+            };
+            if orientation.is_some() && !stabilizing {
+                log_info!(&logger, "[WarpBridge] IMU samples arriving; stabilizing");
+            }
+            stabilizing = orientation.is_some();
+            let homography = match orientation {
+                Some(q) => stabilizer.correction(frame_time_ns, q),
+                None => {
                     stabilizer.reset();
                     stabilizer.passthrough()
                 }
